@@ -1846,6 +1846,176 @@ fn captured_request(c: &mut Connection, request_frame: &[u8]) -> RequestId {
     id
 }
 
+fn sent_raw_range(c: &mut Connection, request: BlockRequest) -> RequestId {
+    let id = match request.direction {
+        AscendingExclusive => {
+            c.request_raw_blocks_ascending_exclusive(request.hash, request.max_blocks)
+        }
+        DescendingInclusive => c.request_raw_blocks(request.hash, request.max_blocks),
+    }
+    .unwrap();
+    let kind = SubstreamKind::RawCe128 { request_id: id };
+    assert_eq!(c.desired_outgoing_substreams(), Some(kind));
+    c.substream_opened(2, kind).unwrap();
+    assert_eq!(drain(c, 2, 7), (Req::Blocks(request).wire(), true));
+    id
+}
+
+#[rstest]
+fn raw_ce128_gp080_captured_ranges(
+    captured_ce128: Ce128,
+    #[values(AscendingExclusive, DescendingInclusive)] direction: Direction,
+    #[values(false, true)] broken_link: bool,
+) {
+    let capture = captured_ce128;
+    assert_eq!(
+        capture.params.protocol_version,
+        crate::jam::params::ProtocolVersion::V080
+    );
+    let mut order: Vec<_> = capture.blocks.iter().collect();
+    let start = if direction == DescendingInclusive {
+        order.reverse();
+        &order[0].header_hash
+    } else {
+        &order[0].parent_hash
+    };
+    let mut c = captured_connection(&capture);
+    let id = sent_raw_range(
+        &mut c,
+        BlockRequest {
+            hash: hex::decode(start).unwrap().try_into().unwrap(),
+            direction,
+            max_blocks: 64,
+        },
+    );
+    // Both directions use the same captured blocks with their original bodies.
+    // Skipping an interior block keeps the wire structurally valid but breaks linkage.
+    let mut payload = Vec::new();
+    for (index, block) in order.iter().enumerate() {
+        if !(broken_link && index == 1) {
+            payload.extend_from_slice(&capture.payload()[block.start..block.end]);
+        }
+    }
+    assert!(feed(&mut c, 2, &frame(&payload), 17).is_empty());
+    let event = c.read_write(2, &[], true, &mut []).event;
+    if broken_link {
+        assert_eq!(
+            event,
+            Some(Event::ProtocolError(ProtocolError::ResponseMismatch))
+        );
+        return;
+    }
+    let Some(Event::RawBlockHeadersResponse {
+        request_id,
+        headers,
+    }) = event
+    else {
+        panic!("expected the complete short range on FIN");
+    };
+    assert_eq!(request_id, id);
+    assert_eq!(headers.len(), order.len());
+    for (header, block) in headers.iter().zip(order) {
+        assert_eq!(
+            header.encoded,
+            capture.payload()[block.start..block.body_start]
+        );
+        assert_eq!(hex::encode(header.hash), block.header_hash);
+        assert_eq!(hex::encode(header.parent), block.parent_hash);
+    }
+}
+
+#[test]
+fn raw_ce128_gp081_captured_epoch_and_ticket_block_spans() {
+    use crate::jam::{chain_spec::JamChainSpec, params::ProtocolVersion};
+
+    let vector: serde_json::Value = serde_json::from_str(include_str!(
+        "../verify/fixtures/gp081-dev-genesis-child.json"
+    ))
+    .unwrap();
+    let spec =
+        JamChainSpec::from_json_bytes(&serde_json::to_vec(&vector["spec"]).unwrap()).unwrap();
+    assert_eq!(spec.params().protocol_version, ProtocolVersion::V081);
+    // Original payload boundaries checked against the independently pinned header hashes.
+    for (field, header_end, expected) in [
+        (
+            "ce128_payload",
+            746,
+            "94f8033f49c8fe2be45733735475207da75aee9977dc0d190bab496d6286084d",
+        ),
+        (
+            "ce128_recent_payload",
+            297,
+            "3165f61fa5d87c1c070a9df93bf17951f048f856c0c3b340f7d88aa00e3de6ac",
+        ),
+    ] {
+        let payload = test_support::json_bytes(&vector[field]);
+        let mut c = Connection::new(
+            spec.params().clone(),
+            handshake(),
+            Limits {
+                max_body_bytes: payload.len() - header_end,
+                ..limits()
+            },
+        )
+        .unwrap();
+        open_up(&mut c);
+        let id = sent_raw_range(
+            &mut c,
+            BlockRequest {
+                hash: hex::decode(expected).unwrap().try_into().unwrap(),
+                direction: DescendingInclusive,
+                max_blocks: 1,
+            },
+        );
+        assert!(feed(&mut c, 2, &frame(&payload), 17).is_empty());
+        let Some(Event::RawBlockHeadersResponse {
+            request_id,
+            headers,
+        }) = c.read_write(2, &[], true, &mut []).event
+        else {
+            panic!("missing {field}");
+        };
+        assert_eq!(request_id, id);
+        let [header] = &headers[..] else {
+            panic!("unexpected number of headers for {field}");
+        };
+        assert_eq!(header.encoded, payload[..header_end]);
+        assert_eq!(hex::encode(header.hash), expected);
+        assert_eq!(header.parent, payload[..32]);
+    }
+}
+
+#[rstest]
+fn raw_ce128_reset_or_cancel_before_fin_releases_the_request(#[values(false, true)] cancel: bool) {
+    let mut c = connected();
+    let id = sent_raw_range(&mut c, request());
+    assert!(feed(&mut c, 2, &block_frame(), 17).is_empty());
+    if cancel {
+        assert_eq!(
+            c.cancel_request(id, RequestError::Cancelled).unwrap(),
+            (
+                Some(2),
+                Event::RequestFailed {
+                    request_id: id,
+                    reason: RequestError::Cancelled
+                }
+            )
+        );
+    } else {
+        assert_eq!(
+            c.substream_reset(2, RequestError::NoData),
+            Some(Event::RequestFailed {
+                request_id: id,
+                reason: RequestError::NoData
+            })
+        );
+    }
+    assert_eq!(c.substream_reset(2, RequestError::NoData), None);
+    assert_eq!(c.streams.len(), 1);
+    assert!(c.streams.iter().any(|(id, _)| *id == 1));
+    assert!(c.request_raw_block(request().hash).is_ok());
+}
+
 fn sent_diagnostic(c: &mut Connection, request: BlockRequest) -> (RequestId, Vec<u8>) {
     let wire = Req::Blocks(request.clone()).wire();
     let id = c.request_diagnostic_blocks(request).unwrap();
