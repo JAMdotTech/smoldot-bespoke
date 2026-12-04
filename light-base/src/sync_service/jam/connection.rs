@@ -968,6 +968,10 @@ impl<P: PlatformRef> Conn<'_, P> {
                 Ok(())
             }
             net::Event::Announcement(a) => self.announcement(a).await,
+            // This client only issues decoded and diagnostic CE128 requests.
+            net::Event::RawBlockResponse { .. } | net::Event::RawBlockHeadersResponse { .. } => {
+                Err(End::ProtocolError)
+            }
             net::Event::BlockResponse { request_id, blocks } => {
                 self.block_response(request_id, blocks).await
             }

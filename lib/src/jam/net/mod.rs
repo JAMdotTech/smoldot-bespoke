@@ -35,13 +35,14 @@ mod ce130;
 mod ce153;
 mod diagnostic_finality;
 mod framing;
+pub mod raw;
 mod up0;
 
 use crate::jam::{
-    codec::DecodeError,
+    codec::{DecodeError, RawBlockHeader},
     params::Params,
     trie::{StateRequest, StateResponse},
-    types::{Announcement, Block, BlockRequest, Handshake, Hash},
+    types::{Announcement, Block, BlockRequest, Direction, Handshake, Hash},
 };
 use alloc::{boxed::Box, vec::Vec};
 
@@ -66,7 +67,8 @@ pub struct Limits {
     pub max_message_size: usize,
     /// Separate CE153 payload budget; does not enlarge other streams' frames.
     pub max_warp_message_size: usize,
-    /// Maximum aggregate opaque body bytes in one returned block sequence.
+    /// Maximum aggregate opaque body bytes retained in a decoded block sequence.
+    /// Raw header ranges skip bodies inside the bounded message frame.
     pub max_body_bytes: usize,
     /// Maximum local or remote handshake leaves.
     pub max_leaves_in_handshake: usize,
@@ -81,6 +83,7 @@ pub struct Limits {
 pub enum SubstreamKind {
     Up0,
     Ce128 { request_id: RequestId },
+    RawCe128 { request_id: RequestId },
     Ce129 { request_id: RequestId },
     Ce130 { request_id: RequestId },
     Ce153 { request_id: RequestId },
@@ -170,6 +173,19 @@ pub enum Event {
         request_wire: Vec<u8>,
         response_wire: Vec<u8>,
     },
+    /// One complete, deframed CE128 payload. It has not been decoded or
+    /// re-encoded; callers must authenticate any header prefix themselves.
+    RawBlockResponse {
+        request_id: RequestId,
+        payload: Vec<u8>,
+    },
+    /// Exact original header byte spans from a directional CE128 range. Bodies
+    /// were structurally skipped to find each boundary but are not retained or
+    /// re-encoded.
+    RawBlockHeadersResponse {
+        request_id: RequestId,
+        headers: Vec<RawBlockHeader>,
+    },
     /// Raw CE130 proof bytes, emitted only after the response FIN. This is not
     /// evidence of finality. Verify the proof against `target` and trusted authorities.
     JustificationResponse {
@@ -218,6 +234,15 @@ struct Pending {
     request: Request,
     opening: bool,
 }
+
+/// A CE128 request using the raw stream path. `return_header_spans` keeps the
+/// legacy complete-payload API distinct from the range API even when the
+/// caller asks the range API for exactly one block.
+struct RawBlockRequest {
+    request: BlockRequest,
+    return_header_spans: bool,
+}
+
 enum Request {
     State {
         request: StateRequest,
@@ -227,6 +252,7 @@ enum Request {
         request: BlockRequest,
         diagnostic: bool,
     },
+    RawBlock(RawBlockRequest),
     Justification(Hash),
     Warp(u32),
     DiagnosticFinality(FinalityRequest),
@@ -237,6 +263,7 @@ impl Request {
         match self {
             Self::State { .. } => SubstreamKind::Ce129 { request_id },
             Self::Block { .. } => SubstreamKind::Ce128 { request_id },
+            Self::RawBlock(_) => SubstreamKind::RawCe128 { request_id },
             Self::Justification(_)
             | Self::DiagnosticFinality(FinalityRequest::Justification(_)) => {
                 SubstreamKind::Ce130 { request_id }
@@ -253,6 +280,7 @@ enum Stream {
     Incoming,
     Up0(up0::Up0),
     Ce128(Box<ce128::Ce128>),
+    RawCe128(Box<raw::RawCe128>),
     Ce130(Box<ce130::Ce130>),
     Ce153(Box<ce153::Ce153>),
     DiagnosticFinality(Box<diagnostic_finality::Exchange>),
@@ -361,6 +389,7 @@ impl Connection {
                 Stream::Up0(stream)
             }
             SubstreamKind::Ce128 { request_id }
+            | SubstreamKind::RawCe128 { request_id }
             | SubstreamKind::Ce129 { request_id }
             | SubstreamKind::Ce130 { request_id }
             | SubstreamKind::Ce153 { request_id } => {
@@ -391,6 +420,15 @@ impl Connection {
                             request.clone(),
                             self.limits.max_message_size,
                             *diagnostic,
+                        )
+                        .map_err(Error::Protocol)?,
+                    )),
+                    Request::RawBlock(request) => Stream::RawCe128(Box::new(
+                        raw::RawCe128::new(
+                            request_id,
+                            request.request.clone(),
+                            request.return_header_spans,
+                            self.limits.max_message_size,
                         )
                         .map_err(Error::Protocol)?,
                     )),
@@ -425,6 +463,7 @@ impl Connection {
                 Ok(self.fail(ProtocolError::Up0Lost))
             }
             SubstreamKind::Ce128 { request_id }
+            | SubstreamKind::RawCe128 { request_id }
             | SubstreamKind::Ce129 { request_id }
             | SubstreamKind::Ce130 { request_id }
             | SubstreamKind::Ce153 { request_id } => {
@@ -482,6 +521,82 @@ impl Connection {
             request,
             diagnostic: true,
         })
+    }
+
+    /// Queues a descending-inclusive CE128 request for exactly one raw block.
+    ///
+    /// The returned [`Event::RawBlockResponse`] contains the original deframed
+    /// payload only after a clean peer FIN. Unlike [`Self::request_blocks`],
+    /// this branch does not decode a block or re-encode its header.
+    pub fn request_raw_block(&mut self, expected_hash: Hash) -> Result<RequestId, Error> {
+        if self.closed {
+            return Err(Error::Closed);
+        }
+        self.queue_request(Request::RawBlock(RawBlockRequest {
+            request: BlockRequest {
+                hash: expected_hash,
+                direction: Direction::DescendingInclusive,
+                max_blocks: 1,
+            },
+            return_header_spans: false,
+        }))
+    }
+
+    /// Queues a bounded descending-inclusive CE128 range while retaining the
+    /// exact original header span of each returned block.
+    ///
+    /// A successful response may contain fewer than `max_blocks`. The caller
+    /// receives each header's original bytes, hash, and decoded parent so it
+    /// can independently authenticate the bytes and decide whether another
+    /// request is required. No opaque block body is retained or re-encoded.
+    pub fn request_raw_blocks(
+        &mut self,
+        expected_hash: Hash,
+        max_blocks: u32,
+    ) -> Result<RequestId, Error> {
+        if self.closed {
+            return Err(Error::Closed);
+        }
+        if max_blocks == 0 {
+            return Err(Error::InvalidRequest);
+        }
+        self.queue_request(Request::RawBlock(RawBlockRequest {
+            request: BlockRequest {
+                hash: expected_hash,
+                direction: Direction::DescendingInclusive,
+                max_blocks,
+            },
+            return_header_spans: true,
+        }))
+    }
+
+    /// Queues a bounded ascending-exclusive CE128 range while retaining the
+    /// exact original header span of each returned block.
+    ///
+    /// The first returned block must name `expected_parent_hash` as its
+    /// parent, and each later block must name the prior returned block as its
+    /// parent. A successful response may contain fewer than `max_blocks`.
+    /// The returned headers are exact wire spans; callers still authenticate
+    /// and persist complete block bodies independently.
+    pub fn request_raw_blocks_ascending_exclusive(
+        &mut self,
+        expected_parent_hash: Hash,
+        max_blocks: u32,
+    ) -> Result<RequestId, Error> {
+        if self.closed {
+            return Err(Error::Closed);
+        }
+        if max_blocks == 0 {
+            return Err(Error::InvalidRequest);
+        }
+        self.queue_request(Request::RawBlock(RawBlockRequest {
+            request: BlockRequest {
+                hash: expected_parent_hash,
+                direction: Direction::AscendingExclusive,
+                max_blocks,
+            },
+            return_header_spans: true,
+        }))
     }
 
     /// Queues a CE130 proof request. The caller must first retain and authenticate
@@ -559,6 +674,7 @@ impl Connection {
                 matches!(
                     s,
                     Stream::Ce128(_)
+                        | Stream::RawCe128(_)
                         | Stream::Ce129(_)
                         | Stream::Ce130(_)
                         | Stream::Ce153(_)
@@ -629,6 +745,7 @@ impl Connection {
             .position(|(_, s)| match s {
                 Stream::Ce129(c) => c.id == request_id,
                 Stream::Ce128(c) => c.id == request_id,
+                Stream::RawCe128(c) => c.id == request_id,
                 Stream::Ce130(c) => c.id == request_id,
                 Stream::Ce153(c) => c.id == request_id,
                 Stream::DiagnosticFinality(c) => c.id == request_id,
@@ -663,6 +780,10 @@ impl Connection {
                 reason,
             }),
             Stream::Ce128(c) => Some(Event::RequestFailed {
+                request_id: c.id,
+                reason,
+            }),
+            Stream::RawCe128(c) => Some(Event::RequestFailed {
                 request_id: c.id,
                 reason,
             }),
@@ -804,6 +925,23 @@ impl Connection {
                     ce.read(&mut remaining, peer_fin, &self.params, &self.limits)
                 }
             }
+            Stream::RawCe128(ce) => {
+                progress.written = ce.writer.write(output);
+                if ce.writer.is_empty() && !ce.fin_sent {
+                    ce.fin_sent = true;
+                    progress.finish_write = true;
+                    // Wait until the caller has committed FIN before accepting
+                    // any response bytes, matching the typed CE128 branch.
+                    Ok(None)
+                } else {
+                    ce.read(
+                        &mut remaining,
+                        peer_fin,
+                        &self.params,
+                        self.limits.max_message_size,
+                    )
+                }
+            }
         };
         progress.read = input.len() - remaining.len();
         match result {
@@ -813,6 +951,8 @@ impl Connection {
                     Some(
                         Event::BlockResponse { .. }
                             | Event::DiagnosticBlockResponse { .. }
+                            | Event::RawBlockResponse { .. }
+                            | Event::RawBlockHeadersResponse { .. }
                             | Event::StateResponse { .. }
                             | Event::DiagnosticStateResponse { .. }
                             | Event::JustificationResponse { .. }

@@ -745,6 +745,69 @@ fn extrinsic_group_ends(params: &Params, bytes: &[u8]) -> Result<[usize; 5], Dec
     ])
 }
 
+/// One structurally delimited CE128 block header retained exactly as it
+/// appeared on the wire.
+///
+/// The decoded `parent` and the BLAKE2b-256 `hash` are metadata used to check
+/// a directional response's linkage. `encoded` is copied directly from the
+/// response before any decoding or re-encoding can change its representation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawBlockHeader {
+    pub encoded: Vec<u8>,
+    pub hash: Hash,
+    pub parent: Hash,
+}
+
+/// Structurally separates a CE128 block sequence while retaining only the
+/// original header byte span for each block.
+///
+/// A CE128 response concatenates `Header ++ Extrinsic` values without block
+/// lengths. This helper uses the same bounded header and extrinsic decoder as
+/// [`Block::decode_sequence`] to find each boundary, but deliberately does
+/// not retain or re-encode an opaque extrinsic body. The returned header bytes
+/// are exact slices copied from `bytes` and are therefore suitable for a
+/// caller that must authenticate the original header representation.
+pub fn decode_block_header_sequence(
+    params: &Params,
+    bytes: &[u8],
+    max_body_bytes: usize,
+    max_blocks: usize,
+) -> Result<Vec<RawBlockHeader>, DecodeError> {
+    let mut input = Decoder::new(bytes);
+    let mut headers = Vec::new();
+    let mut body_budget = max_body_bytes;
+    while !input.bytes.is_empty() {
+        if headers.len() >= max_blocks {
+            return Err(DecodeError::LengthLimit);
+        }
+        let header_start = bytes.len() - input.bytes.len();
+        let header = read_header(params, &mut input)?;
+        let header_end = bytes.len() - input.bytes.len();
+        let body_len = skip_extrinsic(params, input.bytes)?;
+        body_budget = body_budget
+            .checked_sub(body_len)
+            .ok_or(DecodeError::LengthLimit)?;
+        let encoded = bytes
+            .get(header_start..header_end)
+            .ok_or(DecodeError::UnexpectedEnd)?;
+        let mut original = Vec::new();
+        original
+            .try_reserve_exact(encoded.len())
+            .map_err(|_| DecodeError::AllocationFailed)?;
+        original.extend_from_slice(encoded);
+        input.take(body_len)?;
+        headers
+            .try_reserve(1)
+            .map_err(|_| DecodeError::AllocationFailed)?;
+        headers.push(RawBlockHeader {
+            hash: header_hash(&original),
+            parent: header.parent,
+            encoded: original,
+        });
+    }
+    Ok(headers)
+}
+
 impl Block {
     /// Decodes a complete CE128 block sequence, with no count or block lengths.
     /// Extrinsics are delimited structurally and retained as opaque bodies;
@@ -2155,6 +2218,14 @@ mod tests {
         second.header.parent = first.header.hash(&p);
         second.header.slot += 1;
         let bytes = [first.encode(&p), second.encode(&p)].concat();
+        let spans = decode_block_header_sequence(&p, &bytes, body.len() * 2, 2).unwrap();
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].encoded, first.header.encode(&p));
+        assert_eq!(spans[0].hash, header_hash(&spans[0].encoded));
+        assert_eq!(spans[0].parent, first.header.parent);
+        assert_eq!(spans[1].encoded, second.header.encode(&p));
+        assert_eq!(spans[1].hash, header_hash(&spans[1].encoded));
+        assert_eq!(spans[1].parent, second.header.parent);
         assert_eq!(
             Block::decode_sequence(&p, &bytes, body.len() * 2, 2),
             Ok(vec![first.clone(), second])
