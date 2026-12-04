@@ -49,6 +49,66 @@ impl<P: PlatformRef> Conn<'_, P> {
             return Err(End::UnexpectedResponse);
         };
         let elapsed_ms = u64::try_from(elapsed_ms(self.platform, &r.queued)).unwrap_or(u64::MAX);
+        let projection = self
+            .state
+            .lock()
+            .await
+            .diagnostic_ce128
+            .as_ref()
+            .and_then(|pending| pending.request.projection);
+        if let Some(projection) = projection {
+            let peer_knows_anchor = self
+                .advertised
+                .as_ref()
+                .is_some_and(|head| head.hash == r.expected.hash)
+                || self.advertised_leaves.contains(&r.expected.hash);
+            // A successful network decode established framing, FIN, count and ancestry.
+            // Slice the captured payload itself so no header or body is re-encoded.
+            let result = blocks
+                .and_then(|_| {
+                    let payload = response_wire
+                        .get(4..)
+                        .ok_or(net::ProtocolError::UnexpectedFin)?;
+                    let spans = smoldot::jam::requests::block_spans(
+                        self.params,
+                        &r.expected,
+                        payload,
+                        super::FRAME_BYTES,
+                    )?;
+                    let empty_reason = smoldot::jam::requests::empty_reason(
+                        &r.expected,
+                        spans.len(),
+                        peer_knows_anchor,
+                    );
+                    let items: Vec<Vec<u8>> = spans
+                        .into_iter()
+                        .map(|span| match projection {
+                            super::BlockProjection::Blocks => span.block.to_vec(),
+                            super::BlockProjection::Headers => span.header.to_vec(),
+                        })
+                        .collect();
+                    let payload = match projection {
+                        super::BlockProjection::Blocks => payload.to_vec(),
+                        super::BlockProjection::Headers => items.concat(),
+                    };
+                    Ok(super::Ce128Response::Public {
+                        payload,
+                        items,
+                        empty_reason,
+                    })
+                })
+                .map_err(|error| match error {
+                    net::ProtocolError::MessageTooLarge | net::ProtocolError::AllocationFailed => {
+                        super::DiagnosticError::BlockTransport(net::RequestError::ResponseTooLarge)
+                    }
+                    _ => super::DiagnosticError::Malformed,
+                });
+            self.state
+                .lock()
+                .await
+                .complete_ce128_diagnostic(self.peer_index, result);
+            return Ok(());
+        }
         let blocks = blocks
             .map_err(|error| alloc::format!("{error:?}"))
             .and_then(|blocks| {
@@ -105,6 +165,7 @@ impl<P: PlatformRef> Conn<'_, P> {
             .await
             .retain_peer_advertised_target(&h.final_);
         self.advertised = Some(h.final_.clone());
+        self.advertised_leaves = h.leaves.iter().map(|leaf| leaf.hash).collect();
         self.peer_slot = h
             .leaves
             .iter()
@@ -126,6 +187,8 @@ impl<P: PlatformRef> Conn<'_, P> {
         // snapshot in response to that log event.
         let encoded = a.header.encode(self.params);
         let hash = smoldot::jam::codec::header_hash(&encoded);
+        self.advertised_leaves.clear();
+        self.advertised_leaves.push(hash);
         // State anchors retain only fixed-size header fields. They must not be
         // coupled to the bounded full-header repair queue below.
         let within_header_limit = {

@@ -161,6 +161,17 @@ fn rpc_capabilities_reports_local_operations_for_the_selected_mode() {
         assert_eq!(reply["result"]["pinBootnode"], true);
         assert_eq!(reply["result"]["offlineTransport"], true);
         assert_eq!(
+            reply["result"]["publicRequests"].as_array().unwrap().len(),
+            5
+        );
+        assert_eq!(
+            reply["result"]["publicRequests"][4],
+            json!({
+                "method":"jam_unstable_requestCe154", "requestedKind":154,
+                "wireKind":128, "origin":"derived-from-ce128"
+            })
+        );
+        assert_eq!(
             reply["result"]["operations"],
             json!([
                 { "code": "UP0", "operation": "handshake", "enabled": true },
@@ -171,6 +182,49 @@ fn rpc_capabilities_reports_local_operations_for_the_selected_mode() {
                 { "code": "CE153", "operation": "initiate", "enabled": false }
             ])
         );
+    });
+}
+
+#[test]
+fn public_request_placeholders_and_invalid_inputs_require_no_peer() {
+    smol::block_on(async {
+        let (frontend, _notifications, _) = rpc_snapshot(Vec::new());
+        let hash = prefixed([7; 32]);
+        let key = prefixed([0; 31]);
+        for (kind, input) in [
+            (130, json!([hash])),
+            (153, json!([0])),
+            (153, json!([u32::MAX])),
+        ] {
+            let reply = rpc_call(
+                &frontend,
+                &alloc::format!("jam_unstable_requestCe{kind}"),
+                input,
+            )
+            .await;
+            assert_eq!(
+                reply["result"],
+                json!({
+                    "origin":"placeholder", "requestedKind":kind, "wireKind":null, "payload":"0xDEADBEEF"
+                })
+            );
+        }
+        for (method, input) in [
+            ("jam_unstable_requestCe128", json!([hash, 1])),
+            ("jam_unstable_requestCe128", json!([hash, 2, 1])),
+            ("jam_unstable_requestCe129", json!([hash, key, key, -1])),
+            (
+                "jam_unstable_requestCe129",
+                json!([hash, prefixed([1; 31]), key, 0]),
+            ),
+            ("jam_unstable_requestCe129", json!([hash, key, hash, 0])),
+            ("jam_unstable_requestCe130", json!(["0x12"])),
+            ("jam_unstable_requestCe153", json!([4294967296u64])),
+            ("jam_unstable_requestCe154", json!([hash, 1, -1])),
+        ] {
+            let reply = rpc_call(&frontend, method, input).await;
+            assert_eq!(reply["error"]["code"], -32602, "{method}: {reply}");
+        }
     });
 }
 
@@ -494,6 +548,12 @@ fn jam_rpc_answers_its_methods_and_nothing_else() {
             "jamHead_unstable_header",
             "jamHead_unstable_unfollow",
             "jamHead_unstable_unpin",
+            "jam_unstable_capabilities",
+            "jam_unstable_requestCe128",
+            "jam_unstable_requestCe129",
+            "jam_unstable_requestCe130",
+            "jam_unstable_requestCe153",
+            "jam_unstable_requestCe154",
             "jamState_unstable_snapshot",
             "jamState_unstable_peerAttestedSnapshot",
             "jamDiagnostics_unstable_ce128",

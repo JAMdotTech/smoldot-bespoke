@@ -602,6 +602,29 @@ define_methods! {
     /// Describes the local JAM client's installed protocol operations and mode.
     /// This inventory does not make requests to a peer.
     jam_unstable_capabilities() -> serde_json::Value,
+    /// Fetches the original block sequence and its individual complete blocks through CE128.
+    jam_unstable_requestCe128(
+        #[rename = "blockHash"] block_hash: HashHexString,
+        direction: u8,
+        #[rename = "maxBlocks"] max_blocks: u32
+    ) -> serde_json::Value,
+    /// Returns both CE129 response messages for an exact, inclusive peer-reported range.
+    jam_unstable_requestCe129(
+        #[rename = "blockHash"] block_hash: HashHexString,
+        #[rename = "startKey"] start_key: StateKeyHexString,
+        #[rename = "endKey"] end_key: StateKeyHexString,
+        #[rename = "maxSize"] max_size: u32
+    ) -> serde_json::Value,
+    /// Returns a local placeholder for the requested justification.
+    jam_unstable_requestCe130(#[rename = "blockHash"] block_hash: HashHexString) -> serde_json::Value,
+    /// Returns a local placeholder for the requested starting validator set.
+    jam_unstable_requestCe153(#[rename = "setId"] set_id: u32) -> serde_json::Value,
+    /// Projects original header bytes from one CE128 block sequence.
+    jam_unstable_requestCe154(
+        #[rename = "blockHash"] block_hash: HashHexString,
+        direction: u8,
+        #[rename = "maxHeaders"] max_headers: u32
+    ) -> serde_json::Value,
     /// Reads the explorer's small, proof-verified JAM static-state snapshot.
     ///
     /// This is a JAM-specific, unstable method. It is deliberately separate

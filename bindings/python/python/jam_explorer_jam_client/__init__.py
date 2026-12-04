@@ -37,7 +37,6 @@ singleton CE129 reads without opening a second connection.
 """
 
 from ._native import (
-    Ce128Client,
     Ce128ClosedError,
     Ce128FramingError,
     Ce128UnavailableError,
@@ -54,4 +53,20 @@ __all__ = (
     "Ce129StateRequest",
     "Ce129StateResponse",
     "Up0FinalityAnchorReceipt",
+)
+
+from .requests import (
+    Ce128Client,
+    Ce128Result,
+    Ce129Result,
+    Ce154Result,
+    PlaceholderResult,
+    request_capabilities,
+    request_ce130,
+    request_ce153,
+)
+
+__all__ += (
+    "Ce128Result", "Ce129Result", "Ce154Result", "PlaceholderResult",
+    "request_capabilities", "request_ce130", "request_ce153",
 )

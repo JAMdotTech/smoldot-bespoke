@@ -155,7 +155,7 @@ impl Config {
                 })
                 .collect()
         };
-        if peers.is_empty() && genesis.is_empty() {
+        if peers.is_empty() && genesis.is_empty() && !spec.announcement_only() {
             return Err(ConfigError::NoDialablePeer);
         }
         let root = verified_genesis(&params, header.clone(), state);
@@ -340,6 +340,13 @@ pub(crate) struct Ce128Diagnostic {
 pub(crate) struct Ce128Request {
     pub block: BlockRequest,
     pub capture: bool,
+    pub projection: Option<BlockProjection>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlockProjection {
+    Blocks,
+    Headers,
 }
 
 impl Ce128Request {
@@ -361,6 +368,7 @@ impl Ce128Request {
                 max_blocks: max_blocks.unwrap_or(1),
             },
             capture,
+            projection: None,
         })
     }
 }
@@ -368,6 +376,11 @@ impl Ce128Request {
 #[derive(Debug)]
 pub(crate) enum Ce128Response {
     Legacy(Ce128Diagnostic),
+    Public {
+        payload: Vec<u8>,
+        items: Vec<Vec<u8>>,
+        empty_reason: Option<&'static str>,
+    },
     Exchange {
         request: BlockRequest,
         peer: Option<String>,
@@ -384,7 +397,7 @@ pub(crate) struct Ce129RangeDiagnostic {
     pub request: StateRequest,
     pub peer: Option<String>,
     pub elapsed_ms: u64,
-    pub response: Result<trie::StateResponse, String>,
+    pub response: Result<trie::StateResponse, net::ProtocolError>,
     pub request_wire: Vec<u8>,
     pub response_wire: Vec<u8>,
 }
@@ -506,6 +519,12 @@ impl State {
         if self.announcement_only && !request.capture {
             return Err(DiagnosticError::Unavailable);
         }
+        if self.peer_count == 0 {
+            return Err(DiagnosticError::Unavailable);
+        }
+        if self.diagnostic_ce128.as_ref().is_some_and(|p| p.owner.is_none() && p.send_back.is_canceled()) {
+            self.diagnostic_ce128 = None;
+        }
         if self.diagnostic_ce128.is_some() {
             return Err(DiagnosticError::Busy);
         }
@@ -521,6 +540,9 @@ impl State {
     /// Reserves the user-requested CE128 probe for one connected peer. A
     /// failed attempt completes the diagnostic rather than changing sync.
     pub(super) fn reserve_ce128_diagnostic(&mut self, peer: usize) -> Option<Ce128Request> {
+        if self.diagnostic_ce128.as_ref().is_some_and(|p| p.owner.is_none() && p.send_back.is_canceled()) {
+            self.diagnostic_ce128 = None;
+        }
         let pending = self.diagnostic_ce128.as_mut()?;
         if pending.owner.is_some() {
             return None;
@@ -1197,7 +1219,7 @@ async fn run<P: PlatformRef>(
     rx: async_channel::Receiver<ForegroundRequest>,
 ) {
     // Slots keep their index for life; only their candidate changes.
-    let slots = MAX_PEERS;
+    let slots = if config.peers.is_empty() && config.genesis.is_empty() { 0 } else { MAX_PEERS };
     let pool = Pool::new(
         config.peers,
         config.genesis,
@@ -1288,8 +1310,13 @@ async fn run<P: PlatformRef>(
                 }
                 ForegroundRequest::DiagnosticCe128 { request, send_back } => {
                     let state = state.clone();
+                    let timeout = platform.sleep(TIMEOUT);
                     platform.spawn_task("jam-diagnostic-ce128".into(), async move {
-                        let _ = send_back.send(read_ce128_diagnostic(&state, request).await);
+                        let result = future::or(read_ce128_diagnostic(&state, request), async {
+                            timeout.await;
+                            Err(DiagnosticError::BlockTransport(net::RequestError::Timeout))
+                        }).await;
+                        let _ = send_back.send(result);
                     });
                 }
                 ForegroundRequest::DiagnosticCe129 {
@@ -1321,11 +1348,23 @@ async fn run<P: PlatformRef>(
                     if request.start > request.end {
                         let _ = send_back.send(Err(DiagnosticError::InvalidStateRange));
                     } else {
+                        let (tx, rx) = futures_channel::oneshot::channel();
                         state
                             .lock()
                             .await
                             .reads
-                            .start_diagnostic_range(request, send_back);
+                            .start_diagnostic_range(request, tx);
+                        let timeout = platform.sleep(TIMEOUT);
+                        platform.spawn_task("jam-ce129-range-result".into(), async move {
+                            let result = future::or(
+                                async { rx.await.unwrap_or(Err(DiagnosticError::Unavailable)) },
+                                async {
+                                    timeout.await;
+                                    Err(DiagnosticError::StateTransport(net::RequestError::Timeout))
+                                },
+                            ).await;
+                            let _ = send_back.send(result);
+                        });
                     }
                 }
                 ForegroundRequest::ServicesCe129 { request, send_back } => {

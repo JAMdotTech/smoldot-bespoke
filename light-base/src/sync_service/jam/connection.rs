@@ -403,6 +403,8 @@ pub(super) struct Conn<'a, P: PlatformRef> {
     pub(super) state_requested: Option<InFlight<P::Instant, ()>>,
     pub(super) finality_diagnostic: Option<InFlight<P::Instant, net::FinalityRequest>>,
     pub(super) advertised: Option<Final>,
+    /// Hashes named by this connection's UP0 handshake or most recent announcement.
+    pub(super) advertised_leaves: Vec<Hash>,
     /// The advertised peer state hint already queried by CE 128 on this
     /// connection. A later advertised hash becomes eligible for one retry.
     pub(super) state_anchor_attempt: Option<Hash>,
@@ -490,6 +492,7 @@ pub(super) async fn drive_connection<P: PlatformRef>(
         state_requested: None,
         finality_diagnostic: None,
         advertised: None,
+        advertised_leaves: Vec::new(),
         state_anchor_attempt: None,
         advertisement_revision: 0,
         warped: false,

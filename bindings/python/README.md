@@ -11,6 +11,33 @@ Applications own finality policy and persistence. A collector must authenticate
 the original header byte span against a trusted hash with BLAKE2b-256 before
 storing it.
 
+## Exact requests in v0.1.1
+
+Configure `Ce128Client` with the chain's `protocol_version="0.8.0"` or
+`"0.8.1"` and the connection deadline in `request_timeout_ms` (default
+10,000). Existing callers default to GP 0.8.0. ALPN identifies the transport.
+The configured Gray Paper profile determines how the client reads header bytes.
+
+| Method | Result |
+| --- | --- |
+| `client.request_ce128(block_hash, direction, max_blocks)` | One kind-128 exchange. `payload` contains the exact deframed sequence and `blocks` holds complete original block spans, including extrinsic bodies. |
+| `client.request_ce129(block_hash, start_key, end_key, max_size)` | One kind-129 exchange. `payload` contains the two deframed messages in order. `nodes` and `entries` contain the decoded peer-reported state data. The existing verified range method additionally checks a trusted posterior root. |
+| `client.request_ce154(block_hash, direction, max_headers)` | One kind-128 exchange. `headers` holds ordered original header spans and `payload` is their concatenation. |
+| `request_ce130(block_hash)` and `request_ce153(set_id)` | Local placeholders callable without a client. Both return the four bytes `DE AD BE EF`. |
+
+Use 32-byte hashes, 31-byte inclusive state keys, and unsigned 32-bit maxima
+and set IDs. Direction 0 walks from a child upwards in slot order. Direction
+1 starts at the anchor and walks towards its parents. Results carry
+`requested_kind`, `wire_kind` and `origin`. The latter is `peer`,
+`derived-from-ce128` or `placeholder`. Placeholders have `wire_kind=None`.
+`request_capabilities()` returns the origin for each method without a connection.
+
+An empty block/header result includes `empty_reason`. A zero maximum yields
+`zero-maximum`. A positive descending request can yield `unavailable`. For
+positive ascending requests, `known-tip` requires the peer to have advertised
+the anchor in that session. An empty reply without that evidence is
+`indeterminate`. A stream reset raises an exception.
+
 ## Layout
 
 ```text

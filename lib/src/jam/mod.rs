@@ -5,6 +5,7 @@ pub mod finality;
 pub mod metadata;
 pub mod net;
 pub mod params;
+pub mod requests;
 pub mod state;
 #[cfg(test)]
 mod test_support;

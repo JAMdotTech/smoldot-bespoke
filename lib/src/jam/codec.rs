@@ -758,6 +758,36 @@ pub struct RawBlockHeader {
     pub parent: Hash,
 }
 
+/// Original wire slices of one complete CE128 block and its header prefix.
+#[derive(Debug, PartialEq, Eq)]
+pub struct BlockSpan<'a> {
+    pub block: &'a [u8],
+    pub header: &'a [u8],
+    pub hash: Hash,
+    pub parent: Hash,
+}
+
+pub(super) fn read_block_span<'a>(
+    params: &Params,
+    input: &mut Decoder<'a>,
+    body_budget: &mut usize,
+) -> Result<BlockSpan<'a>, DecodeError> {
+    let start = input.remaining();
+    let header = read_header(params, input)?;
+    let header_bytes = &start[..start.len() - input.remaining().len()];
+    let body_len = skip_extrinsic(params, input.remaining())?;
+    *body_budget = body_budget
+        .checked_sub(body_len)
+        .ok_or(DecodeError::LengthLimit)?;
+    input.take(body_len)?;
+    Ok(BlockSpan {
+        block: &start[..start.len() - input.remaining().len()],
+        header: header_bytes,
+        hash: header_hash(header_bytes),
+        parent: header.parent,
+    })
+}
+
 /// Structurally separates a CE128 block sequence while retaining only the
 /// original header byte span for each block.
 ///
@@ -780,28 +810,18 @@ pub fn decode_block_header_sequence(
         if headers.len() >= max_blocks {
             return Err(DecodeError::LengthLimit);
         }
-        let header_start = bytes.len() - input.bytes.len();
-        let header = read_header(params, &mut input)?;
-        let header_end = bytes.len() - input.bytes.len();
-        let body_len = skip_extrinsic(params, input.bytes)?;
-        body_budget = body_budget
-            .checked_sub(body_len)
-            .ok_or(DecodeError::LengthLimit)?;
-        let encoded = bytes
-            .get(header_start..header_end)
-            .ok_or(DecodeError::UnexpectedEnd)?;
+        let span = read_block_span(params, &mut input, &mut body_budget)?;
         let mut original = Vec::new();
         original
-            .try_reserve_exact(encoded.len())
+            .try_reserve_exact(span.header.len())
             .map_err(|_| DecodeError::AllocationFailed)?;
-        original.extend_from_slice(encoded);
-        input.take(body_len)?;
+        original.extend_from_slice(span.header);
         headers
             .try_reserve(1)
             .map_err(|_| DecodeError::AllocationFailed)?;
         headers.push(RawBlockHeader {
-            hash: header_hash(&original),
-            parent: header.parent,
+            hash: span.hash,
+            parent: span.parent,
             encoded: original,
         });
     }

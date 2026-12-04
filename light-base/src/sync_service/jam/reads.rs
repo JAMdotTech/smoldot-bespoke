@@ -614,35 +614,11 @@ impl<P: PlatformRef> Conn<'_, P> {
         };
         state.reads.owner = None;
         drop(state);
-        let response = response
-            .map_err(|error| alloc::format!("{error:?}"))
-            .and_then(|response| {
-                if response
-                    .entries
-                    .windows(2)
-                    .any(|pair| pair[0].0 >= pair[1].0)
-                {
-                    return Err("entries are not in strictly increasing key order".into());
-                }
-                if response
-                    .entries
-                    .iter()
-                    .any(|(key, _)| *key < request.start || *key > request.end)
-                {
-                    return Err("entry outside the inclusive requested range".into());
-                }
-                let mut seen = alloc::collections::BTreeSet::new();
-                if response.nodes.iter().any(|node| !seen.insert(node)) {
-                    return Err("duplicate boundary node".into());
-                }
-                // JAMNP-S permits one key/value pair to exceed the requested size.
-                if response.entries.len() != 1
-                    && response_wire.len().saturating_sub(8) > request.max_size as usize
-                {
-                    return Err("encoded response exceeds requested maximum size".into());
-                }
-                Ok(response)
-            });
+        let response = response.and_then(|response| {
+            let size = response_wire.len().checked_sub(8).ok_or(net::ProtocolError::UnexpectedFin)?;
+            smoldot::jam::requests::validate_state(&request, &response, size)?;
+            Ok(response)
+        });
         let outcome = if response.is_ok() { "ok" } else { "malformed" };
         request_ended!(
             self,

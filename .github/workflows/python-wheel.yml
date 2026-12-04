@@ -3,6 +3,15 @@ name: Collector Python wheel
 on:
   pull_request:
   workflow_dispatch:
+  push:
+    branches: ['**']
+    paths:
+      - 'lib/**'
+      - 'bindings/python/**'
+      - 'contracts/jam-ce128/**'
+      - 'tools/jam-request-tests/**'
+      - 'tools/check-python-wheel.py'
+      - '.github/workflows/python-wheel.yml'
 
 permissions:
   contents: read
@@ -105,6 +114,15 @@ jobs:
               "machine": platform.machine(),
           }
           (directory / "provenance.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+      - name: Exercise the installed wheel against a controlled JAM peer
+        shell: bash
+        run: |
+          python -m venv "$RUNNER_TEMP/jam-peer"
+          peer_python="$RUNNER_TEMP/jam-peer/bin/python"
+          if [[ "$RUNNER_OS" == Windows ]]; then peer_python="$RUNNER_TEMP/jam-peer/Scripts/python.exe"; fi
+          "$peer_python" -m pip install -r tools/jam-request-tests/requirements.txt
+          "$peer_python" -m pip install --no-index --no-deps target/wheels/*.whl
+          "$peer_python" -I tools/jam-request-tests/check-wheel.py target/wheels/*.whl
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: collector-wheel-${{ matrix.platform }}-${{ github.sha }}

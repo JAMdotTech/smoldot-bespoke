@@ -37,7 +37,7 @@ const JAM_PIN_BYTES: usize = 4 * 1024 * 1024;
 const JAM_PIN_COUNT: usize = 512;
 
 /// The methods a JAM chain answers, as `rpc_methods` lists them.
-const METHODS: [&str; 16] = [
+const METHODS: [&str; 21] = [
     "chainSpec_v1_chainName",
     "chainSpec_v1_genesisHash",
     "chainSpec_v1_properties",
@@ -46,6 +46,11 @@ const METHODS: [&str; 16] = [
     "jamHead_unstable_unfollow",
     "jamHead_unstable_unpin",
     "jam_unstable_capabilities",
+    "jam_unstable_requestCe128",
+    "jam_unstable_requestCe129",
+    "jam_unstable_requestCe130",
+    "jam_unstable_requestCe153",
+    "jam_unstable_requestCe154",
     "jamState_unstable_snapshot",
     "jamState_unstable_peerAttestedSnapshot",
     "jamDiagnostics_unstable_ce128",
@@ -74,12 +79,97 @@ fn capabilities_json(announcement_only: bool) -> serde_json::Value {
         "schemaVersion": 1,
         "pinBootnode": true,
         "offlineTransport": true,
-        "operations": operations
+        "operations": operations,
+        "publicRequests": [
+            {"method":"jam_unstable_requestCe128", "requestedKind":128, "wireKind":128, "origin":"peer"},
+            {"method":"jam_unstable_requestCe129", "requestedKind":129, "wireKind":129, "origin":"peer"},
+            {"method":"jam_unstable_requestCe130", "requestedKind":130, "wireKind":null, "origin":"placeholder"},
+            {"method":"jam_unstable_requestCe153", "requestedKind":153, "wireKind":null, "origin":"placeholder"},
+            {"method":"jam_unstable_requestCe154", "requestedKind":154, "wireKind":128, "origin":"derived-from-ce128"}
+        ]
     })
 }
 
 fn hash_hex(hash: [u8; 32]) -> String {
     alloc::format!("0x{}", hex::encode(hash))
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    alloc::format!("0x{}", hex::encode(bytes))
+}
+
+fn placeholder_json(kind: u8) -> serde_json::Value {
+    serde_json::json!({
+        "origin": "placeholder", "requestedKind": kind, "wireKind": null,
+        "payload": alloc::format!("0x{}", hex::encode_upper(smoldot::jam::requests::PLACEHOLDER)),
+    })
+}
+
+async fn public_block_request(
+    service: &sync_service::jam::JamSyncService,
+    hash: [u8; 32],
+    direction: u8,
+    maximum: u32,
+    projection: sync_service::jam::BlockProjection,
+) -> Result<serde_json::Value, sync_service::jam::DiagnosticError> {
+    use sync_service::jam::{BlockProjection, Ce128Request, Ce128Response, DiagnosticError};
+    let mut request = Ce128Request::new(hash, Some(direction), Some(maximum))?;
+    request.projection = Some(projection);
+    let Ce128Response::Public {
+        payload,
+        items,
+        empty_reason,
+    } = service.diagnostic_ce128(request).await?
+    else {
+        return Err(DiagnosticError::Malformed);
+    };
+    let items = items
+        .iter()
+        .map(|bytes| hex_bytes(bytes))
+        .collect::<Vec<_>>();
+    Ok(match projection {
+        BlockProjection::Blocks => serde_json::json!({
+            "origin":"peer", "requestedKind":128, "wireKind":128, "payload":hex_bytes(&payload),
+            "blocks":items, "emptyReason":empty_reason,
+        }),
+        BlockProjection::Headers => serde_json::json!({
+            "origin":"derived-from-ce128", "requestedKind":154, "wireKind":128, "payload":hex_bytes(&payload),
+            "headers":items, "emptyReason":empty_reason,
+        }),
+    })
+}
+
+fn public_state_json(
+    range: sync_service::jam::Ce129RangeDiagnostic,
+) -> Result<serde_json::Value, sync_service::jam::DiagnosticError> {
+    use sync_service::jam::DiagnosticError;
+    let response = range.response
+    .map_err(|error| match error {
+        smoldot::jam::net::ProtocolError::MessageTooLarge
+        | smoldot::jam::net::ProtocolError::AllocationFailed => {
+            DiagnosticError::StateTransport(smoldot::jam::net::RequestError::ResponseTooLarge)
+        }
+        _ => DiagnosticError::Malformed,
+    })?;
+    let mut frames = range.response_wire.as_slice();
+    let mut next_payload = || {
+        let (prefix, rest) = frames.split_at_checked(4)?;
+        let len = usize::try_from(u32::from_le_bytes(prefix.try_into().ok()?)).ok()?;
+        let (payload, tail) = rest.split_at_checked(len)?;
+        frames = tail;
+        Some(payload)
+    };
+    let nodes_payload = next_payload().ok_or(DiagnosticError::Malformed)?;
+    let entries_payload = next_payload().ok_or(DiagnosticError::Malformed)?;
+    if !frames.is_empty() {
+        return Err(DiagnosticError::Malformed);
+    }
+    Ok(serde_json::json!({
+        "origin":"peer", "requestedKind":129, "wireKind":129,
+        "payload":[hex_bytes(nodes_payload), hex_bytes(entries_payload)],
+        "nodes":response.nodes.iter().map(|node| hex_bytes(node)).collect::<Vec<_>>(),
+        "entries":state_entries_json(response.entries),
+    }))
 }
 
 fn state_snapshot_json(snapshot: sync_service::jam::StateSnapshot) -> serde_json::Value {
@@ -134,6 +224,9 @@ fn ce128_response_json(response: sync_service::jam::Ce128Response) -> serde_json
     use sync_service::jam::Ce128Response;
 
     match response {
+        Ce128Response::Public { .. } => {
+            unreachable!("a diagnostic RPC requested diagnostic output")
+        }
         Ce128Response::Legacy(block) => ce128_diagnostic_json(block),
         Ce128Response::Exchange {
             request,
@@ -293,7 +386,7 @@ fn ce129_range_json(range: sync_service::jam::Ce129RangeDiagnostic) -> serde_jso
                 .collect::<Vec<_>>();
             (state_entries_json(decoded.entries), nodes, None)
         }
-        Err(error) => (Vec::new(), Vec::new(), Some(error)),
+        Err(error) => (Vec::new(), Vec::new(), Some(alloc::format!("{error:?}"))),
     };
     serde_json::json!({
         "message": "CE129",
@@ -911,6 +1004,105 @@ pub(crate) async fn run_jam<P: PlatformRef>(
                                 let _ = responses.send(response).await;
                             },
                         );
+                        continue;
+                    }
+                    methods::MethodCall::jam_unstable_requestCe130 { .. } => {
+                        methods::Response::jam_unstable_requestCe130(placeholder_json(130))
+                            .to_json_response(request_id)
+                    }
+                    methods::MethodCall::jam_unstable_requestCe153 { .. } => {
+                        methods::Response::jam_unstable_requestCe153(placeholder_json(153))
+                            .to_json_response(request_id)
+                    }
+                    methods::MethodCall::jam_unstable_requestCe128 {
+                        ref block_hash,
+                        direction,
+                        max_blocks: maximum,
+                    }
+                    | methods::MethodCall::jam_unstable_requestCe154 {
+                        ref block_hash,
+                        direction,
+                        max_headers: maximum,
+                    } => {
+                        use sync_service::jam::BlockProjection;
+                        let hash = block_hash.0;
+                        let projection = if matches!(
+                            method,
+                            methods::MethodCall::jam_unstable_requestCe128 { .. }
+                        ) {
+                            BlockProjection::Blocks
+                        } else {
+                            BlockProjection::Headers
+                        };
+                        let service = config.sync_service.clone();
+                        let responses = responses.clone();
+                        let request_id = String::from(request_id);
+                        config
+                            .platform
+                            .spawn_task("jam-public-block-request".into(), async move {
+                                let response = match public_block_request(
+                                    &service, hash, direction, maximum, projection,
+                                )
+                                .await
+                                {
+                                    Ok(value) => match projection {
+                                        BlockProjection::Blocks => {
+                                            methods::Response::jam_unstable_requestCe128(value)
+                                        }
+                                        BlockProjection::Headers => {
+                                            methods::Response::jam_unstable_requestCe154(value)
+                                        }
+                                    }
+                                    .to_json_response(&request_id),
+                                    Err(error) => diagnostic_error(&request_id, error),
+                                };
+                                let _ = responses.send(response).await;
+                            });
+                        continue;
+                    }
+                    methods::MethodCall::jam_unstable_requestCe129 {
+                        block_hash,
+                        start_key,
+                        end_key,
+                        max_size,
+                    } => {
+                        if start_key.0 > end_key.0 {
+                            let _ = responses
+                                .send(parse::build_error_response(
+                                    request_id,
+                                    parse::ErrorResponse::InvalidParams(Some(
+                                        "startKey exceeds endKey",
+                                    )),
+                                    None,
+                                ))
+                                .await;
+                            continue;
+                        }
+                        let request = smoldot::jam::trie::StateRequest {
+                            block: block_hash.0,
+                            start: start_key.0,
+                            end: end_key.0,
+                            max_size,
+                        };
+                        let service = config.sync_service.clone();
+                        let responses = responses.clone();
+                        let request_id = String::from(request_id);
+                        config
+                            .platform
+                            .spawn_task("jam-public-state-request".into(), async move {
+                                let response = match service
+                                    .diagnostic_ce129_range(request)
+                                    .await
+                                    .and_then(public_state_json)
+                                {
+                                    Ok(value) => {
+                                        methods::Response::jam_unstable_requestCe129(value)
+                                            .to_json_response(&request_id)
+                                    }
+                                    Err(error) => diagnostic_error(&request_id, error),
+                                };
+                                let _ = responses.send(response).await;
+                            });
                         continue;
                     }
                     methods::MethodCall::jamDiagnostics_unstable_ce128 {

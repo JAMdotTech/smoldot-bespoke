@@ -29,8 +29,8 @@ use smoldot::jam::{
         Connection as SmoldotConnection, Event, Limits, RequestError, RequestId, SubstreamId,
         SubstreamKind,
     },
-    params::Params,
-    trie::{self, StateKey, StateRequest, StateResponse},
+    params::{Params, ProtocolVersion},
+    trie::{self, StateKey, StateRequest},
     types::{Direction, Final, Handshake, Header},
 };
 use thiserror::Error;
@@ -39,6 +39,8 @@ use x509_parser::{
     extensions::GeneralName, parse_x509_certificate, prelude::FromDer, time::ASN1Time,
     x509::SubjectPublicKeyInfo,
 };
+
+pub mod requests;
 
 pub const HASH_BYTES: usize = 32;
 /// Exact byte width of a JAM fixed/static state key.
@@ -274,6 +276,7 @@ pub struct ClientConfig {
     local_finalized_hash: Hash,
     local_finalized_slot: u32,
     protocol_parameters: Vec<u8>,
+    protocol_version: ProtocolVersion,
     max_response_bytes: usize,
     max_handshake_leaves: usize,
 }
@@ -351,6 +354,7 @@ impl ClientConfig {
             local_finalized_hash,
             local_finalized_slot,
             protocol_parameters,
+            protocol_version: ProtocolVersion::V080,
             max_response_bytes,
             max_handshake_leaves,
         })
@@ -364,10 +368,26 @@ impl ClientConfig {
         jamnp_s_peer_name(&self.peer_public_key)
     }
 
+    pub fn with_protocol_version(mut self, version: &str) -> Result<Self, Ce128Error> {
+        self.protocol_version = match version {
+            "0.8.0" => ProtocolVersion::V080,
+            "0.8.1" => ProtocolVersion::V081,
+            _ => {
+                return Err(Ce128Error::Configuration(
+                    "protocol_version must be 0.8.0 or 0.8.1".into(),
+                ));
+            }
+        };
+        Ok(self)
+    }
+
     fn params(&self) -> Result<Params, Ce128Error> {
-        Params::from_protocol_parameters(&self.protocol_parameters).map_err(|error| {
-            Ce128Error::Configuration(format!("invalid protocol_parameters: {error:?}"))
-        })
+        let mut params =
+            Params::from_protocol_parameters(&self.protocol_parameters).map_err(|error| {
+                Ce128Error::Configuration(format!("invalid protocol_parameters: {error:?}"))
+            })?;
+        params.protocol_version = self.protocol_version;
+        Ok(params)
     }
 
     fn limits(&self) -> Limits {
@@ -375,7 +395,7 @@ impl ClientConfig {
         Limits {
             max_message_size: self.max_response_bytes,
             max_warp_message_size: self.max_response_bytes,
-            max_body_bytes: 0,
+            max_body_bytes: self.max_response_bytes,
             max_leaves_in_handshake: self.max_handshake_leaves,
             // One authenticated UP0 stream, the bounded raw-body window, and
             // one spare stream for an unsolicited peer attempt that we reset.
@@ -1097,44 +1117,33 @@ impl Driver {
         }
     }
 
-    /// Drive one CE129 stream until its bounded, decoded state response is
-    /// complete. Proof verification happens after this method returns so it
-    /// can bind the response to the caller's explicitly supplied state root.
-    fn feed_state(
+    fn feed_response(
         &mut self,
         id: SubstreamId,
         mut input: &[u8],
         peer_fin: bool,
-    ) -> Result<Option<(RequestId, StateResponse)>, Ce128Error> {
+        label: &str,
+    ) -> Result<Option<Event>, Ce128Error> {
         loop {
             let progress = self.protocol.read_write(id, input, peer_fin, &mut []);
             if progress.written != 0 || progress.finish_write {
-                return Err(Ce128Error::Framing(
-                    "CE129 produced unexpected outbound state".into(),
-                ));
+                return Err(Ce128Error::Framing(format!(
+                    "{label} produced unexpected outbound state"
+                )));
             }
             if let Some(event) = progress.event {
-                match event {
-                    Event::StateResponse {
-                        request_id,
-                        response,
-                        ..
-                    } => return Ok(Some((request_id, response))),
-                    other => {
-                        return Err(event_error(other).unwrap_or_else(|| {
-                            Ce128Error::Framing("unexpected JAMNP event on CE129".into())
-                        }));
-                    }
-                }
+                return Ok(Some(event));
             }
             if progress.reset {
-                return Err(Ce128Error::Framing("JAMNP reset CE129".into()));
+                return Err(Ce128Error::Framing(format!("JAMNP reset {label}")));
             }
             if progress.read == 0 {
                 if input.is_empty() {
                     return Ok(None);
                 }
-                return Err(Ce128Error::Framing("CE129 reader made no progress".into()));
+                return Err(Ce128Error::Framing(format!(
+                    "{label} reader made no progress"
+                )));
             }
             input = &input[progress.read..];
             if input.is_empty() {
@@ -1773,8 +1782,18 @@ async fn request_verified_state(
         ));
     }
     driver.flush(stream_id, &mut sender).await?;
-    let (response_id, response) =
-        await_state_response(driver, connection, stream_id, &mut receiver).await?;
+    let event = await_response(driver, connection, stream_id, &mut receiver, "CE129").await?;
+    let (response_id, response) = match event {
+        Event::StateResponse {
+            request_id,
+            response,
+            ..
+        } => (request_id, response),
+        other => {
+            return Err(event_error(other)
+                .unwrap_or_else(|| Ce128Error::Framing("unexpected JAMNP event on CE129".into())));
+        }
+    };
     if response_id != request_id {
         return Err(Ce128Error::Framing(
             "CE129 response carried the wrong request identifier".into(),
@@ -1790,12 +1809,13 @@ async fn request_verified_state(
     })
 }
 
-async fn await_state_response(
+async fn await_response(
     driver: &mut Driver,
     connection: &Connection,
     stream_id: SubstreamId,
     receiver: &mut RecvStream,
-) -> Result<(RequestId, StateResponse), Ce128Error> {
+    label: &str,
+) -> Result<Event, Ce128Error> {
     loop {
         let read = Box::pin(receiver.read_chunk(16 * 1024, true));
         let accepted = Box::pin(connection.accept_bi());
@@ -1803,23 +1823,25 @@ async fn await_state_response(
         match select(read, select(accepted, closed)).await {
             Either::Left((read, _)) => match read {
                 Ok(Some(chunk)) => {
-                    if let Some(response) = driver.feed_state(stream_id, &chunk.bytes, false)? {
+                    if let Some(response) =
+                        driver.feed_response(stream_id, &chunk.bytes, false, label)?
+                    {
                         return Ok(response);
                     }
                 }
                 Ok(None) => {
-                    if let Some(response) = driver.feed_state(stream_id, &[], true)? {
+                    if let Some(response) = driver.feed_response(stream_id, &[], true, label)? {
                         return Ok(response);
                     }
-                    return Err(Ce128Error::Framing(
-                        "peer closed CE129 without a complete response".into(),
-                    ));
+                    return Err(Ce128Error::Framing(format!(
+                        "peer closed {label} without a complete response"
+                    )));
                 }
                 Err(error) => {
                     let event = driver
                         .protocol
                         .substream_reset(stream_id, reset_reason(&error));
-                    return Err(peer_stream_read_error("CE129", &error, event));
+                    return Err(peer_stream_read_error(label, &error, event));
                 }
             },
             Either::Right((Either::Left((accepted, _)), _)) => {
@@ -1833,7 +1855,7 @@ async fn await_state_response(
             }
             Either::Right((Either::Right((close_reason, _)), _)) => {
                 return Err(Ce128Error::Connection(format!(
-                    "QUIC closed during CE129 ({})",
+                    "QUIC closed during {label} ({})",
                     connection_error_context(&close_reason)
                 )));
             }
@@ -2330,6 +2352,7 @@ struct AuthenticatedUp0Session {
     connection: Connection,
     driver: Driver,
     anchor: Up0FinalityAnchor,
+    peer_leaves: Vec<Hash>,
 }
 
 /// Open one authenticated JAMNP-S session and retain its UP0 receipt for a
@@ -2355,6 +2378,7 @@ async fn open_authenticated_up0_session(
     }
     driver.flush(up0_id, &mut up0_sender).await?;
     let remote = await_handshake(&mut driver, up0_id, &mut up0_receiver, &connection).await?;
+    let peer_leaves = remote.leaves.iter().map(|leaf| leaf.hash).collect();
     let anchor = up0_finality_anchor(
         config,
         remote,
@@ -2368,6 +2392,7 @@ async fn open_authenticated_up0_session(
         connection,
         driver,
         anchor,
+        peer_leaves,
     })
 }
 
@@ -3976,6 +4001,7 @@ mod tests {
             local_private_key_der: vec![1],
             local_finalized_hash: [0; HASH_BYTES],
             local_finalized_slot: 0,
+            protocol_version: ProtocolVersion::V080,
             protocol_parameters: vec![],
             max_response_bytes: 37,
             max_handshake_leaves: 0,

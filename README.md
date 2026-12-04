@@ -59,11 +59,37 @@ Distribute `client.mjs`, `client.wasm`, `client.version`, and `LICENSE` together
 The version file contains the lowercase SHA-256 digest of the module bytes followed
 by the WASM bytes. Observatory uses this digest to identify the pair.
 
-The [browser CI workflow](.github/workflows/observatory-browser.yml) builds this
-bundle on pull requests. For same-repository pull requests and manual runs it also
-tests the staged files in a pinned Observatory checkout. When Observatory is
-private, set the fork's Actions secret `OBSERVATORY_READ_TOKEN` to a credential
-with read access to that repository's contents.
+The [browser CI workflow](.github/workflows/observatory-browser.yml) tests the
+built files in Chromium against a local JAM peer. The
+[wheel workflow](.github/workflows/python-wheel.yml) tests the installed native
+package on Linux x64, Windows x64 and macOS arm64. Both checks use this fork alone.
+
+## Public JAM requests in v0.1.1
+
+The browser JSON-RPC and the Python `Ce128Client` expose the following methods.
+Pass hashes as 32 bytes and state keys as 31 bytes. Python takes bytes and
+browser JSON takes `0x`-prefixed hex. All request fields in the table are required.
+
+| Browser JSON-RPC | Python | Returned data |
+| --- | --- | --- |
+| `jam_unstable_requestCe128(blockHash, direction, maxBlocks)` | `request_ce128(block_hash, direction, max_blocks)` | Original response payload and ordered complete block bytes from one CE128 stream. |
+| `jam_unstable_requestCe129(blockHash, startKey, endKey, maxSize)` | `request_ce129(block_hash, start_key, end_key, max_size)` | Two original message payloads, boundary nodes and ordered key/value entries for the inclusive range. |
+| `jam_unstable_requestCe154(blockHash, direction, maxHeaders)` | `request_ce154(block_hash, direction, max_headers)` | Exact header bytes parsed from one CE128 block range, in order. The payload concatenates the headers without their bodies. |
+| `jam_unstable_requestCe130(blockHash)` | `request_ce130(block_hash)` | Local placeholder with payload `0xDEADBEEF`. |
+| `jam_unstable_requestCe153(setId)` | `request_ce153(set_id)` | Local placeholder with payload `0xDEADBEEF`. |
+
+Use direction `0` for children starting immediately after the anchor and `1`
+for the anchor followed by its parents. The count, size and set ID accept the
+full unsigned 32-bit range. Local receive budgets still bound the reply.
+CE129 results are peer-reported. Use the proof-verified Python API when your
+application has a trusted posterior root. CE154 downloads the full CE128 range
+and checks header linkage. Short replies are valid. An empty ascending range
+can be indeterminate when the peer's knowledge of the anchor is unknown.
+
+Inspect `origin` before using a result. CE128 and CE129 report `peer`, CE154
+reports `derived-from-ce128` and wire kind 128, and CE130 and CE153 report
+`placeholder` with a null wire kind. The two placeholders work offline and
+carry four bytes of local test data. [Protocol and release contract](V0.1.1.md)
 
 # Frequently asked questions
 
