@@ -38,7 +38,9 @@ jobs:
       - name: Test the shared JAM core and public RPC contract
         run: |
           cargo +1.93.0 test --locked --lib -p smoldot --no-default-features --features std -- jam::
-          cargo +1.93.0 test --locked --lib -p smoldot-light --no-default-features --features std -- sync_service::jam::tests
+          cargo +1.93.0 test --locked --lib -p smoldot-light --no-default-features --features std -- \
+            public_request offline_passive_chain announcement_only legacy_ce129_range ce129_diagnostic \
+            rpc_capabilities jam_rpc_answers_its_methods
       - name: Build the checked-out browser client
         working-directory: tools/observatory-browser
         run: |

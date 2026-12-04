@@ -344,7 +344,6 @@ impl Control {
 
     /// The scripted CE 128 response to `request`.
     fn blocks(&mut self, request: BlockRequest) -> Result<Vec<u8>, Reset> {
-        assert!((1..=64).contains(&request.max_blocks));
         let reset = self.io.block_resets.front();
         if reset.is_some_and(|(direction, _)| *direction == request.direction) {
             let (_, reason) = self.io.block_resets.pop_front().unwrap();
@@ -353,6 +352,7 @@ impl Control {
         }
         let mut payload = Vec::new();
         let mut hash = request.hash;
+        // The script serves at most 64 blocks even if the caller sends u32::MAX.
         for _ in 0..request.max_blocks.min(64) {
             let response = match request.direction {
                 Direction::DescendingInclusive => self.responses.get_key_value(&hash),
@@ -393,8 +393,9 @@ impl Control {
             .io
             .reject_batch_above
             .is_some_and(|limit| request.max_blocks > limit);
+        let empty_request = request.max_blocks == 0;
         self.requests.push(request);
-        if payload.is_empty() {
+        if payload.is_empty() && !empty_request {
             self.io.no_blocks += 1;
             return Err(Reset(Some(6), "no block"));
         }

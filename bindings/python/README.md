@@ -34,8 +34,8 @@ and set IDs. Direction 0 walks from a child upwards in slot order. Direction
 
 An empty block/header result includes `empty_reason`. A zero maximum yields
 `zero-maximum`. A positive descending request can yield `unavailable`. For
-positive ascending requests, `known-tip` requires the peer to have advertised
-the anchor in that session. An empty reply without that evidence is
+positive ascending requests, `known-tip` means the same peer advertised the
+anchor as a leaf, or as its finalized block with no leaves. An empty reply without that evidence is
 `indeterminate`. A stream reset raises an exception.
 
 ## Layout
@@ -51,9 +51,8 @@ The native adapter compiles the fork's [Rust core](../../lib/) with the `std`
 feature. Its workspace and Cargo lockfile live under `native/`. Maturin packages
 the PyO3 module and the typed Python facade together. The Python distribution
 is `jam-explorer-jam-client` and the import is `jam_explorer_jam_client`.
-The native client uses the GP 0.8.0 header rules when it reads the supplied
-protocol parameter bytes. Its `alpn_version` argument selects the QUIC
-protocol name separately.
+`protocol_version` selects the header rules for the supplied protocol
+parameters. `alpn_version` separately selects the QUIC protocol name.
 
 ## Python API
 
