@@ -26,6 +26,29 @@ This repository contains the following components:
 
 [![dependency status](https://deps.rs/repo/github/paritytech/smoldot/status.svg)](https://deps.rs/repo/github/paritytech/smoldot)
 
+## Build the JAM Observatory browser client
+
+With Node.js 24 installed, run these commands from the root of this fork.
+
+```sh
+rustup toolchain install 1.93.0 --profile minimal --target wasm32v1-none
+cd tools/observatory-browser
+npm ci
+npm run build
+```
+
+The build compiles the checked-out Rust sources and bundles their matching JavaScript
+bindings. It writes four files under `target/browser/` at the repository root.
+Distribute `client.mjs`, `client.wasm`, `client.version`, and `LICENSE` together.
+The version file contains the lowercase SHA-256 digest of the module bytes followed
+by the WASM bytes. Observatory uses this digest to identify the pair.
+
+The [browser CI workflow](.github/workflows/observatory-browser.yml) builds this
+bundle on pull requests. For same-repository pull requests and manual runs it also
+tests the staged files in a pinned Observatory checkout. When Observatory is
+private, set the fork's Actions secret `OBSERVATORY_READ_TOKEN` to a credential
+with read access to that repository's contents.
+
 # Frequently asked questions
 
 ## Does smoldot support &lt;blockchain&gt;?

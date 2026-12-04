@@ -1,0 +1,95 @@
+name: Observatory browser bundle
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build browser bundle
+    runs-on: ubuntu-latest
+    outputs:
+      checksums: ${{ steps.verify.outputs.checksums }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '24.13.0'
+      - name: Install Rust and the WASM target
+        run: rustup toolchain install 1.93.0 --profile minimal --target wasm32v1-none
+      - name: Build the checked-out browser client
+        working-directory: tools/observatory-browser
+        run: |
+          npm ci
+          npm run build
+      - name: Verify the module/WASM pair and record all four hashes
+        id: verify
+        working-directory: target/browser
+        run: |
+          cat client.mjs client.wasm | sha256sum | cut -d ' ' -f 1 | cmp - client.version
+          cmp LICENSE "$GITHUB_WORKSPACE/LICENSE"
+          sha256sum client.mjs client.wasm client.version LICENSE | tee "$RUNNER_TEMP/browser.sha256"
+          {
+            echo 'checksums<<END_SHA256'
+            cat "$RUNNER_TEMP/browser.sha256"
+            echo 'END_SHA256'
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: observatory-browser-${{ github.sha }}
+          if-no-files-found: error
+          path: |
+            target/browser/client.mjs
+            target/browser/client.wasm
+            target/browser/client.version
+            target/browser/LICENSE
+
+  observatory:
+    name: Offline Observatory acceptance (trusted branches)
+    needs: build
+    # Keep private Observatory sources out of external and Dependabot PR runners.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+       github.event.pull_request.user.login != 'dependabot[bot]')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the pinned Observatory consumer
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: JAMdotTech/explorer-observatory
+          ref: 83d3a1b5f8a1fc6faea72da1f1493fb722c57b34
+          path: observatory
+          token: ${{ secrets.OBSERVATORY_READ_TOKEN || github.token }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '24.13.0'
+      - name: Install the pinned consumer dependencies
+        working-directory: observatory
+        run: npm ci
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: observatory-browser-${{ github.sha }}
+          path: candidate
+      - name: Verify and stage the candidate
+        env:
+          BUILD_CHECKSUMS: ${{ needs.build.outputs.checksums }}
+        run: |
+          printf '%s\n' "$BUILD_CHECKSUMS" > "$RUNNER_TEMP/browser.sha256"
+          (cd candidate && sha256sum --strict --check "$RUNNER_TEMP/browser.sha256")
+          mkdir -p observatory/public/smoldot
+          cp candidate/{client.mjs,client.wasm,client.version,LICENSE} observatory/public/smoldot/
+          (cd observatory/public/smoldot && sha256sum --strict --check "$RUNNER_TEMP/browser.sha256")
+      - name: Test the staged client against both offline anchors
+        working-directory: observatory
+        run: |
+          npm test
+          node scripts/check-anchor.mjs
+          cd public/smoldot
+          sha256sum --strict --check "$RUNNER_TEMP/browser.sha256"
