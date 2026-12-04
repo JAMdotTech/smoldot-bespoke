@@ -563,6 +563,85 @@ fn diagnostic_ce129_captures_real_two_frame_response_after_fin() {
 }
 
 #[test]
+fn exact_ce129_bounds_both_messages_before_reading_the_entries_payload() {
+    let capture: serde_json::Value =
+        serde_json::from_str(include_str!("../trie/fixtures/polkajam-ce129.json")).unwrap();
+    let item = capture["exchanges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == "single-c8")
+        .unwrap();
+    let captured = test_support::json_bytes(&item["response_frame_hex"]);
+    let nodes_len = u32::from_le_bytes(captured[..4].try_into().unwrap()) as usize;
+    let entries_start = 4 + nodes_len + 4;
+    let aggregate = captured.len() - 8;
+    assert_eq!((nodes_len, captured.len() - entries_start), (576, 2050));
+    let request = StateRequest {
+        block: test_support::json_array(&item["block"]),
+        start: test_support::json_array(&item["start"]),
+        end: test_support::json_array(&item["end"]),
+        // A singleton may exceed this peer-facing maximum, including zero.
+        max_size: 0,
+    };
+
+    for (mode, budget, succeeds) in [
+        (StateResponseMode::Exact, aggregate - 1, false),
+        (StateResponseMode::Exact, aggregate, true),
+        (StateResponseMode::Diagnostic, aggregate - 1, true),
+    ] {
+        let mut c = connection_with(|limits| limits.max_message_size = budget).unwrap();
+        open_up(&mut c);
+        let id = if mode == StateResponseMode::Exact {
+            c.request_exact_state(request.clone()).unwrap()
+        } else {
+            c.request_diagnostic_state(request.clone()).unwrap()
+        };
+        let kind = SubstreamKind::Ce129 { request_id: id };
+        assert_eq!(c.desired_outgoing_substreams(), Some(kind));
+        c.substream_opened(2, kind).unwrap();
+        assert_eq!(
+            drain(&mut c, 2, 7),
+            (Req::State(request.clone()).wire(), true)
+        );
+        // Only the second frame's length is available when the cap must reject.
+        assert!(feed(&mut c, 2, &captured[..entries_start - 1], 3).is_empty());
+        let prefix = c.read_write(
+            2,
+            &captured[entries_start - 1..entries_start],
+            false,
+            &mut [],
+        );
+        if !succeeds {
+            assert!(prefix.reset);
+            assert_eq!(
+                prefix.event,
+                Some(Event::RequestFailed {
+                    request_id: id,
+                    reason: RequestError::ResponseTooLarge,
+                })
+            );
+        } else {
+            assert!(!prefix.reset && prefix.event.is_none());
+            assert!(feed(&mut c, 2, &captured[entries_start..], 7).is_empty());
+            let Some(Event::DiagnosticStateResponse {
+                request_id,
+                response: Ok(response),
+                response_wire,
+                ..
+            }) = c.read_write(2, &[], true, &mut []).event
+            else {
+                panic!("missing CE129 singleton")
+            };
+            assert_eq!(request_id, id);
+            assert_eq!(response.entries.len(), 1);
+            assert_eq!(response_wire, captured);
+        }
+        assert_eq!(c.streams.len(), 1);
+    }
+}
+
+#[test]
 fn diagnostic_ce129_preserves_malformed_wire_and_up0() {
     for (response_wire, error) in [
         (Vec::new(), ProtocolError::UnexpectedFin),

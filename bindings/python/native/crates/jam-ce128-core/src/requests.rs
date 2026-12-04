@@ -126,7 +126,7 @@ async fn exchange_in_session(
             "CE128",
         ),
         PeerRequest::State(state) => (
-            driver.protocol.request_diagnostic_state(state.clone()),
+            driver.protocol.request_exact_state(state.clone()),
             "CE129",
         ),
     };

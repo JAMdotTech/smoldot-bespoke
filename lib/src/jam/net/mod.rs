@@ -243,10 +243,17 @@ struct RawBlockRequest {
     return_header_spans: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StateResponseMode {
+    Standard,
+    Diagnostic,
+    Exact,
+}
+
 enum Request {
     State {
         request: StateRequest,
-        diagnostic: bool,
+        mode: StateResponseMode,
     },
     Block {
         request: BlockRequest,
@@ -399,17 +406,9 @@ impl Connection {
                     .position(|p| p.id == request_id && p.opening && p.request.kind(p.id) == kind)
                     .ok_or(Error::InvalidState)?;
                 let stream = match &self.pending[position].request {
-                    Request::State {
-                        request,
-                        diagnostic,
-                    } => Stream::Ce129(Box::new(
-                        ce129::Ce129::new(
-                            request_id,
-                            request,
-                            self.limits.max_message_size,
-                            *diagnostic,
-                        )
-                        .map_err(Error::Protocol)?,
+                    Request::State { request, mode } => Stream::Ce129(Box::new(
+                        ce129::Ce129::new(request_id, request, self.limits.max_message_size, *mode)
+                            .map_err(Error::Protocol)?,
                     )),
                     Request::Block {
                         request,
@@ -629,7 +628,7 @@ impl Connection {
         }
         self.queue_request(Request::State {
             request,
-            diagnostic: false,
+            mode: StateResponseMode::Standard,
         })
     }
 
@@ -637,16 +636,27 @@ impl Connection {
     /// on the wire, including zero, while local frame and allocation limits
     /// continue to bound the response.
     pub fn request_diagnostic_state(&mut self, request: StateRequest) -> Result<RequestId, Error> {
+        self.queue_state_capture(request, StateResponseMode::Diagnostic)
+    }
+
+    /// Preserves the peer-facing maximum independently of the local aggregate cap.
+    /// Both deframed response messages together must fit `Limits::max_message_size`.
+    pub fn request_exact_state(&mut self, request: StateRequest) -> Result<RequestId, Error> {
+        self.queue_state_capture(request, StateResponseMode::Exact)
+    }
+
+    fn queue_state_capture(
+        &mut self,
+        request: StateRequest,
+        mode: StateResponseMode,
+    ) -> Result<RequestId, Error> {
         if request.start > request.end {
             return Err(Error::InvalidRequest);
         }
         if self.limits.max_message_size < 98 {
             return Err(Error::Limit);
         }
-        self.queue_request(Request::State {
-            request,
-            diagnostic: true,
-        })
+        self.queue_request(Request::State { request, mode })
     }
 
     /// Queues a CE153 request sharing the pending-request budget with CE128/129/130.
@@ -969,7 +979,7 @@ impl Connection {
                 if matches!(
                     &self.streams[position].1,
                     Stream::Ce128(_) | Stream::DiagnosticFinality(_)
-                ) || matches!(&self.streams[position].1, Stream::Ce129(ce) if ce.diagnostic) =>
+                ) || matches!(&self.streams[position].1, Stream::Ce129(ce) if ce.is_diagnostic()) =>
             {
                 // A response can exceed our local byte budget. Drop only its stream.
                 progress.event = self.substream_reset(id, RequestError::ResponseTooLarge);

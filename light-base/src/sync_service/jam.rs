@@ -1389,10 +1389,14 @@ async fn run<P: PlatformRef>(
                             .lock()
                             .await
                             .reads
-                            .start_diagnostic_range(request, send_back);
+                            .start_diagnostic_range(request, false, send_back);
                     } else {
                         let (tx, rx) = futures_channel::oneshot::channel();
-                        state.lock().await.reads.start_diagnostic_range(request, tx);
+                        state
+                            .lock()
+                            .await
+                            .reads
+                            .start_diagnostic_range(request, true, tx);
                         let timeout = platform.sleep(TIMEOUT);
                         platform.spawn_task("jam-ce129-range-result".into(), async move {
                             let result = future::or(

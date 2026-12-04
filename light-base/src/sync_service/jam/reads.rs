@@ -134,6 +134,7 @@ pub(super) enum PendingStateRead {
     ),
     DiagnosticRange(
         StateRequest,
+        bool, // Public requests use an aggregate receive budget.
         futures_channel::oneshot::Sender<Result<Ce129RangeDiagnostic, DiagnosticError>>,
     ),
 }
@@ -143,7 +144,7 @@ impl PendingStateRead {
         match self {
             Self::Verified(read, _) => &read.request,
             Self::PeerAttested(read, _) => &read.request,
-            Self::Services(request, _) | Self::DiagnosticRange(request, _) => request,
+            Self::Services(request, _) | Self::DiagnosticRange(request, _, _) => request,
         }
     }
 
@@ -152,14 +153,14 @@ impl PendingStateRead {
             Self::Verified(_, tx) => tx.is_canceled(),
             Self::PeerAttested(_, tx) => tx.is_canceled(),
             Self::Services(_, tx) => tx.is_canceled(),
-            Self::DiagnosticRange(_, tx) => tx.is_canceled(),
+            Self::DiagnosticRange(_, _, tx) => tx.is_canceled(),
         }
     }
 
     fn trust(&self) -> Option<Trust> {
         match self {
             Self::Verified(read, _) => Some(read.trust),
-            Self::PeerAttested(_, _) | Self::Services(_, _) | Self::DiagnosticRange(_, _) => None,
+            Self::PeerAttested(_, _) | Self::Services(_, _) | Self::DiagnosticRange(..) => None,
         }
     }
 
@@ -168,7 +169,7 @@ impl PendingStateRead {
             Self::Verified(read, _) => read_purpose(read.trust),
             Self::PeerAttested(_, _) => "peer-attested",
             Self::Services(_, _) => "services",
-            Self::DiagnosticRange(_, _) => RANGE_DIAGNOSTIC,
+            Self::DiagnosticRange(..) => RANGE_DIAGNOSTIC,
         }
     }
 
@@ -183,7 +184,7 @@ impl PendingStateRead {
             Self::Services(_, tx) => {
                 let _ = tx.send(Err(StateReadError::Unavailable));
             }
-            Self::DiagnosticRange(_, tx) => {
+            Self::DiagnosticRange(_, _, tx) => {
                 let _ = tx.send(Err(DiagnosticError::Unavailable));
             }
         }
@@ -285,7 +286,7 @@ impl StateReads {
             self.pending = None;
         }
         if self.pending.is_some() || self.owner.is_some() {
-            if let PendingStateRead::DiagnosticRange(_, tx) = pending {
+            if let PendingStateRead::DiagnosticRange(_, _, tx) = pending {
                 let _ = tx.send(Err(DiagnosticError::StateReadBusy));
             }
             return Err(net::Error::Limit);
@@ -299,9 +300,10 @@ impl StateReads {
     pub(super) fn start_diagnostic_range(
         &mut self,
         request: StateRequest,
+        public: bool,
         tx: futures_channel::oneshot::Sender<Result<Ce129RangeDiagnostic, DiagnosticError>>,
     ) {
-        let _ = self.start_pending(PendingStateRead::DiagnosticRange(request, tx));
+        let _ = self.start_pending(PendingStateRead::DiagnosticRange(request, public, tx));
     }
 
     pub(super) fn reserve(&mut self, peer: usize) -> Option<StateRequest> {
@@ -608,7 +610,7 @@ impl<P: PlatformRef> Conn<'_, P> {
         if state.reads.owner != Some(self.peer_index) {
             return Err(End::UnexpectedResponse);
         }
-        let Some(PendingStateRead::DiagnosticRange(request, tx)) = state.reads.pending.take()
+        let Some(PendingStateRead::DiagnosticRange(request, _, tx)) = state.reads.pending.take()
         else {
             return Err(End::UnexpectedResponse);
         };
@@ -728,7 +730,7 @@ impl<P: PlatformRef> Conn<'_, P> {
                 if state.reads.owner != Some(self.peer_index) {
                     return Err(End::UnexpectedResponse);
                 }
-                let Some(PendingStateRead::DiagnosticRange(_, tx)) = state.reads.pending.take()
+                let Some(PendingStateRead::DiagnosticRange(_, _, tx)) = state.reads.pending.take()
                 else {
                     return Err(End::UnexpectedResponse);
                 };
@@ -767,7 +769,12 @@ impl<P: PlatformRef> Conn<'_, P> {
             let max_size = request.max_size;
             let start = request.start;
             let end = request.end;
-            let result = if purpose == RANGE_DIAGNOSTIC {
+            let result = if matches!(
+                s.reads.pending,
+                Some(PendingStateRead::DiagnosticRange(_, true, _))
+            ) {
+                self.connection.request_exact_state(request)
+            } else if purpose == RANGE_DIAGNOSTIC {
                 self.connection.request_diagnostic_state(request)
             } else {
                 self.connection.request_state(request)

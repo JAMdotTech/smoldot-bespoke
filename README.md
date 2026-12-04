@@ -80,7 +80,9 @@ browser JSON takes `0x`-prefixed hex. All request fields in the table are requir
 
 Use direction `0` for children starting immediately after the anchor and `1`
 for the anchor followed by its parents. The count, size and set ID accept the
-full unsigned 32-bit range. Local receive budgets still bound the reply.
+full unsigned 32-bit range. The CE129 local receive budget covers the combined
+payload sizes of the boundary-node and entries messages, including when the
+peer returns a single entry larger than the requested size.
 CE129 preserves the peer's boundary-node order and checks the order and bounds
 of the returned keys. Use the proof-verified Python API when your application
 has a trusted posterior root. CE154 downloads the full CE128 range

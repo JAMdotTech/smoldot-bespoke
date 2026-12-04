@@ -367,6 +367,30 @@ fn announcement_only_accepts_explicit_ce128_and_denies_legacy_lookup() {
 }
 
 #[test]
+fn offline_passive_chain_answers_finality_placeholders_without_dialing() {
+    smol::block_on(async {
+        let (platform, raw, hash, _) = fixture_setup();
+        let mut spec: Value = serde_json::from_str(&raw).unwrap();
+        spec["announcement_only"] = json!(true);
+        spec["bootnodes_p256"] = json!([]);
+        let mut client = RpcClient::new(&platform, &spec.to_string());
+        for (kind, args) in [(130, json!([prefixed(hash)])), (153, json!([0]))] {
+            let reply = client
+                .call(&alloc::format!("jam_unstable_requestCe{kind}"), args)
+                .await;
+            assert_eq!(
+                reply["result"],
+                json!({
+                    "origin":"placeholder", "requestedKind":kind, "wireKind":null, "payload":"0xDEADBEEF"
+                })
+            );
+        }
+        client.remove().await;
+        assert_eq!(platform.0.lock().unwrap().attempts, 0);
+    });
+}
+
+#[test]
 fn public_requests_project_exact_block_and_state_payloads_through_rpc() {
     smol::block_on(async {
         let (platform, raw, hash, header) = fixture_setup();
@@ -434,6 +458,54 @@ fn public_requests_project_exact_block_and_state_payloads_through_rpc() {
             }
             .encode()
         );
+    });
+}
+
+#[test]
+fn legacy_ce129_range_keeps_diagnostic_error_details_and_wire_bytes() {
+    smol::block_on(async {
+        let (platform, raw, hash, _) = fixture_setup();
+        let mut spec: Value = serde_json::from_str(&raw).unwrap();
+        spec["announcement_only"] = json!(true);
+        let mut client = RpcClient::new(&platform, &spec.to_string());
+        let key = [1; 31];
+        let entry = [&key[..], &[0]].concat();
+        let invalid = [
+            (
+                vec![],
+                [entry.as_slice(), entry.as_slice()].concat(),
+                "entries are not in strictly increasing key order",
+            ),
+            (
+                vec![],
+                [&[2; 31][..], &[0]].concat(),
+                "entry outside the inclusive requested range",
+            ),
+            (vec![0xaa; 128], vec![], "duplicate boundary node"),
+            (
+                vec![0xaa; 64],
+                vec![],
+                "encoded response exceeds requested maximum size",
+            ),
+        ];
+        for (nodes, entries, detail) in invalid {
+            let wire = [framed(nodes), framed(entries)].concat();
+            platform
+                .0
+                .lock()
+                .unwrap()
+                .io
+                .state_responses
+                .push_back(Ok(wire.clone()));
+            let reply = client
+                .call(
+                    "jamDiagnostics_unstable_ce129Range",
+                    json!([prefixed(hash), prefixed(key), prefixed(key), 0]),
+                )
+                .await;
+            assert_eq!(reply["result"]["decodeError"], detail, "{reply}");
+            assert_eq!(reply["result"]["wire"]["response"]["hex"], prefixed(wire));
+        }
     });
 }
 
