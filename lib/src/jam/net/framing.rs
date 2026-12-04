@@ -146,7 +146,11 @@ impl Writer {
     }
 
     /// Exposes the original frame after its last byte has been written.
-    pub(super) fn write_observed(&mut self, output: &mut [u8], completed: impl FnOnce(&[u8])) -> usize {
+    pub(super) fn write_observed(
+        &mut self,
+        output: &mut [u8],
+        completed: impl FnOnce(&[u8]),
+    ) -> usize {
         let count = output.len().min(self.bytes.len() - self.position);
         output[..count].copy_from_slice(&self.bytes[self.position..self.position + count]);
         self.position += count;

@@ -107,8 +107,8 @@ fn peer_attested_snapshot_json(
 }
 
 fn ce128_extrinsics_json(groups: [Vec<u8>; 5]) -> serde_json::Value {
-    let [tickets, preimages, guarantees, assurances, disputes] = groups
-        .map(|group| alloc::format!("0x{}", hex::encode(group)));
+    let [tickets, preimages, guarantees, assurances, disputes] =
+        groups.map(|group| alloc::format!("0x{}", hex::encode(group)));
     serde_json::json!({
         "tickets": tickets, "preimages": preimages, "guarantees": guarantees,
         "assurances": assurances, "disputes": disputes,
@@ -136,7 +136,12 @@ fn ce128_response_json(response: sync_service::jam::Ce128Response) -> serde_json
     match response {
         Ce128Response::Legacy(block) => ce128_diagnostic_json(block),
         Ce128Response::Exchange {
-            request, peer, elapsed_ms, request_wire, response_wire, blocks,
+            request,
+            peer,
+            elapsed_ms,
+            request_wire,
+            response_wire,
+            blocks,
         } => {
             let (direction_byte, direction) = match request.direction {
                 Direction::AscendingExclusive => (0, "ascending-exclusive"),
@@ -264,7 +269,9 @@ fn ce129_diagnostic_json(diagnostic: sync_service::jam::Ce129Diagnostic) -> serd
     })
 }
 
-fn state_entries_json(entries: Vec<(smoldot::jam::trie::StateKey, Vec<u8>)>) -> Vec<serde_json::Value> {
+fn state_entries_json(
+    entries: Vec<(smoldot::jam::trie::StateKey, Vec<u8>)>,
+) -> Vec<serde_json::Value> {
     entries
         .into_iter()
         .map(|(key, value)| {
@@ -279,7 +286,9 @@ fn state_entries_json(entries: Vec<(smoldot::jam::trie::StateKey, Vec<u8>)>) -> 
 fn ce129_range_json(range: sync_service::jam::Ce129RangeDiagnostic) -> serde_json::Value {
     let (entries, nodes, error) = match range.response {
         Ok(decoded) => {
-            let nodes = decoded.nodes.into_iter()
+            let nodes = decoded
+                .nodes
+                .into_iter()
                 .map(|node| alloc::format!("0x{}", hex::encode(node)))
                 .collect::<Vec<_>>();
             (state_entries_json(decoded.entries), nodes, None)
@@ -323,23 +332,31 @@ fn services_range_json(range: sync_service::jam::ServicesStateRange) -> serde_js
 
 fn finality_diagnostic_json(result: sync_service::jam::FinalityDiagnostic) -> serde_json::Value {
     let (kind, message, target) = match &result.request {
-        smoldot::jam::net::FinalityRequest::Justification(hash) => (130, "CE130", serde_json::json!(hash_hex(*hash))),
+        smoldot::jam::net::FinalityRequest::Justification(hash) => {
+            (130, "CE130", serde_json::json!(hash_hex(*hash)))
+        }
         smoldot::jam::net::FinalityRequest::Warp(set) => (153, "CE153", serde_json::json!(set)),
     };
     let (decoded, error) = match result.proofs {
         Ok(proofs) => {
-            let mut summaries = proofs.into_iter().map(|proof| serde_json::json!({
-                "round": proof.round().to_string(),
-                "setId": proof.set_id(),
-                "targetHash": hash_hex(proof.target().hash),
-                "posteriorStateRoot": hash_hex(proof.target().state_root),
-                "slot": proof.target().slot,
-                "precommitCount": proof.precommit_count(),
-                "ancestryCount": proof.ancestry_count(),
-            }));
+            let mut summaries = proofs.into_iter().map(|proof| {
+                serde_json::json!({
+                    "round": proof.round().to_string(),
+                    "setId": proof.set_id(),
+                    "targetHash": hash_hex(proof.target().hash),
+                    "posteriorStateRoot": hash_hex(proof.target().state_root),
+                    "slot": proof.target().slot,
+                    "precommitCount": proof.precommit_count(),
+                    "ancestryCount": proof.ancestry_count(),
+                })
+            });
             let value = match result.request {
-                smoldot::jam::net::FinalityRequest::Justification(_) => serde_json::json!({"justification": summaries.next()}),
-                smoldot::jam::net::FinalityRequest::Warp(_) => serde_json::json!({"fragments": summaries.collect::<Vec<_>>()}),
+                smoldot::jam::net::FinalityRequest::Justification(_) => {
+                    serde_json::json!({"justification": summaries.next()})
+                }
+                smoldot::jam::net::FinalityRequest::Warp(_) => {
+                    serde_json::json!({"fragments": summaries.collect::<Vec<_>>()})
+                }
             };
             (Some(value), None)
         }
@@ -368,10 +385,7 @@ fn finality_diagnostic_json(result: sync_service::jam::FinalityDiagnostic) -> se
     })
 }
 
-fn diagnostic_error(
-    request_id: &str,
-    error: sync_service::jam::DiagnosticError,
-) -> String {
+fn diagnostic_error(request_id: &str, error: sync_service::jam::DiagnosticError) -> String {
     let (code, message) = match error {
         sync_service::jam::DiagnosticError::FinalityDiagnosticBusy => {
             (-33020, "another CE130 or CE153 diagnostic is in progress")
@@ -379,7 +393,9 @@ fn diagnostic_error(
         sync_service::jam::DiagnosticError::FinalityDiagnosticTransport(reason) => {
             let message = alloc::format!("finality diagnostic stream failed: {reason:?}");
             return parse::build_error_response(
-                request_id, parse::ErrorResponse::ApplicationDefined(-33021, &message), None,
+                request_id,
+                parse::ErrorResponse::ApplicationDefined(-33021, &message),
+                None,
             );
         }
         sync_service::jam::DiagnosticError::InvalidBlockDirection => {
@@ -425,12 +441,14 @@ fn diagnostic_error(
         sync_service::jam::DiagnosticError::StateReadBusy => {
             (-33016, "the shared CE129 state-read slot is already in use")
         }
-        sync_service::jam::DiagnosticError::Unavailable => {
-            (-33014, "the connected peer did not complete the diagnostic request")
-        }
-        sync_service::jam::DiagnosticError::Malformed => {
-            (-33015, "the peer diagnostic response did not match its request")
-        }
+        sync_service::jam::DiagnosticError::Unavailable => (
+            -33014,
+            "the connected peer did not complete the diagnostic request",
+        ),
+        sync_service::jam::DiagnosticError::Malformed => (
+            -33015,
+            "the peer diagnostic response did not match its request",
+        ),
     };
     parse::build_error_response(
         request_id,
@@ -845,17 +863,19 @@ pub(crate) async fn run_jam<P: PlatformRef>(
                         let sync_service = config.sync_service.clone();
                         let responses = responses.clone();
                         let request_id = String::from(request_id);
-                        config
-                            .platform
-                            .spawn_task("jam-peer-attested-snapshot".into(), async move {
+                        config.platform.spawn_task(
+                            "jam-peer-attested-snapshot".into(),
+                            async move {
                                 let response = match sync_service
                                     .peer_attested_state_snapshot()
                                     .await
                                 {
-                                    Ok(snapshot) => methods::Response::jamState_unstable_peerAttestedSnapshot(
-                                        peer_attested_snapshot_json(snapshot),
-                                    )
-                                    .to_json_response(&request_id),
+                                    Ok(snapshot) => {
+                                        methods::Response::jamState_unstable_peerAttestedSnapshot(
+                                            peer_attested_snapshot_json(snapshot),
+                                        )
+                                        .to_json_response(&request_id)
+                                    }
                                     Err(sync_service::jam::StateSnapshotError::NoPeerTarget)
                                     | Err(sync_service::jam::StateSnapshotError::NoPeerAnchor) => {
                                         parse::build_error_response(
@@ -889,11 +909,14 @@ pub(crate) async fn run_jam<P: PlatformRef>(
                                     }
                                 };
                                 let _ = responses.send(response).await;
-                            });
+                            },
+                        );
                         continue;
                     }
                     methods::MethodCall::jamDiagnostics_unstable_ce128 {
-                        block_hash, direction, max_blocks,
+                        block_hash,
+                        direction,
+                        max_blocks,
                     } => {
                         let sync_service = config.sync_service.clone();
                         let responses = responses.clone();
@@ -902,16 +925,20 @@ pub(crate) async fn run_jam<P: PlatformRef>(
                             .platform
                             .spawn_task("jam-diagnostic-ce128".into(), async move {
                                 let result = match sync_service::jam::Ce128Request::new(
-                                    block_hash.0, direction, max_blocks,
+                                    block_hash.0,
+                                    direction,
+                                    max_blocks,
                                 ) {
                                     Ok(probe) => sync_service.diagnostic_ce128(probe).await,
                                     Err(error) => Err(error),
                                 };
                                 let response = match result {
-                                    Ok(diagnostic) => methods::Response::jamDiagnostics_unstable_ce128(
-                                        ce128_response_json(diagnostic),
-                                    )
-                                    .to_json_response(&request_id),
+                                    Ok(diagnostic) => {
+                                        methods::Response::jamDiagnostics_unstable_ce128(
+                                            ce128_response_json(diagnostic),
+                                        )
+                                        .to_json_response(&request_id)
+                                    }
                                     Err(error) => diagnostic_error(&request_id, error),
                                 };
                                 let _ = responses.send(response).await;
@@ -932,22 +959,30 @@ pub(crate) async fn run_jam<P: PlatformRef>(
                                     .diagnostic_ce129(block_hash.0, state_key)
                                     .await
                                 {
-                                    Ok(diagnostic) => methods::Response::jamDiagnostics_unstable_ce129(
-                                        ce129_diagnostic_json(diagnostic),
-                                    )
-                                    .to_json_response(&request_id),
+                                    Ok(diagnostic) => {
+                                        methods::Response::jamDiagnostics_unstable_ce129(
+                                            ce129_diagnostic_json(diagnostic),
+                                        )
+                                        .to_json_response(&request_id)
+                                    }
                                     Err(error) => diagnostic_error(&request_id, error),
                                 };
                                 let _ = responses.send(response).await;
                             });
                         continue;
                     }
-                    methods::MethodCall::jamDiagnostics_unstable_finalityRequest { kind, target } => {
+                    methods::MethodCall::jamDiagnostics_unstable_finalityRequest {
+                        kind,
+                        target,
+                    } => {
                         use smoldot::jam::net::FinalityRequest;
                         let input = match kind {
-                            130 => serde_json::from_value::<methods::HashHexString>(target).ok()
+                            130 => serde_json::from_value::<methods::HashHexString>(target)
+                                .ok()
                                 .map(|hash| FinalityRequest::Justification(hash.0)),
-                            153 => target.as_u64().and_then(|set| u32::try_from(set).ok())
+                            153 => target
+                                .as_u64()
+                                .and_then(|set| u32::try_from(set).ok())
                                 .map(FinalityRequest::Warp),
                             _ => None,
                         };
@@ -974,23 +1009,36 @@ pub(crate) async fn run_jam<P: PlatformRef>(
                         continue;
                     }
                     methods::MethodCall::jamDiagnostics_unstable_ce129Range {
-                        block_hash, start_key, end_key, max_size,
+                        block_hash,
+                        start_key,
+                        end_key,
+                        max_size,
                     } => {
                         let request = smoldot::jam::trie::StateRequest {
-                            block: block_hash.0, start: start_key.0, end: end_key.0, max_size,
+                            block: block_hash.0,
+                            start: start_key.0,
+                            end: end_key.0,
+                            max_size,
                         };
                         let sync_service = config.sync_service.clone();
                         let responses = responses.clone();
                         let request_id = String::from(request_id);
-                        config.platform.spawn_task("jam-diagnostic-ce129-range".into(), async move {
-                            let response = match sync_service.diagnostic_ce129_range(request).await {
-                                Ok(range) => methods::Response::jamDiagnostics_unstable_ce129Range(
-                                    ce129_range_json(range),
-                                ).to_json_response(&request_id),
-                                Err(error) => diagnostic_error(&request_id, error),
-                            };
-                            let _ = responses.send(response).await;
-                        });
+                        config.platform.spawn_task(
+                            "jam-diagnostic-ce129-range".into(),
+                            async move {
+                                let response =
+                                    match sync_service.diagnostic_ce129_range(request).await {
+                                        Ok(range) => {
+                                            methods::Response::jamDiagnostics_unstable_ce129Range(
+                                                ce129_range_json(range),
+                                            )
+                                            .to_json_response(&request_id)
+                                        }
+                                        Err(error) => diagnostic_error(&request_id, error),
+                                    };
+                                let _ = responses.send(response).await;
+                            },
+                        );
                         continue;
                     }
                     methods::MethodCall::jamServices_unstable_ce129 {
@@ -1008,16 +1056,18 @@ pub(crate) async fn run_jam<P: PlatformRef>(
                         let sync_service = config.sync_service.clone();
                         let responses = responses.clone();
                         let request_id = String::from(request_id);
-                        config.platform.spawn_task("jam-services-ce129".into(), async move {
-                            let response = match sync_service.services_ce129(request).await {
-                                Ok(range) => methods::Response::jamServices_unstable_ce129(
-                                    services_range_json(range),
-                                )
-                                .to_json_response(&request_id),
-                                Err(error) => diagnostic_error(&request_id, error),
-                            };
-                            let _ = responses.send(response).await;
-                        });
+                        config
+                            .platform
+                            .spawn_task("jam-services-ce129".into(), async move {
+                                let response = match sync_service.services_ce129(request).await {
+                                    Ok(range) => methods::Response::jamServices_unstable_ce129(
+                                        services_range_json(range),
+                                    )
+                                    .to_json_response(&request_id),
+                                    Err(error) => diagnostic_error(&request_id, error),
+                                };
+                                let _ = responses.send(response).await;
+                            });
                         continue;
                     }
                     methods::MethodCall::jam_unstable_capabilities {} => {

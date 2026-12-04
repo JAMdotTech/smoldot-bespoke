@@ -551,12 +551,17 @@ impl<P: PlatformRef> Conn<'_, P> {
         // A passive session can serve a manual exchange but never schedules
         // automatic CE128, state, finality, discovery, or catch-up here.
         if announcement_only {
-            if self.handshaken && self.state_requested.is_none()
-                && self.finality_diagnostic.is_none() && self.requested.is_none()
+            if self.handshaken
+                && self.state_requested.is_none()
+                && self.finality_diagnostic.is_none()
+                && self.requested.is_none()
             {
                 self.request_manual_finality().await?;
             }
-            if self.handshaken && self.state_requested.is_none() && self.finality_diagnostic.is_none() {
+            if self.handshaken
+                && self.state_requested.is_none()
+                && self.finality_diagnostic.is_none()
+            {
                 self.request_state().await?;
             }
             return self.wait(true).await;
@@ -576,7 +581,9 @@ impl<P: PlatformRef> Conn<'_, P> {
         let pause_imports = {
             let mut s = self.state.lock().await;
             let full = s.tree.len() >= s.max_blocks;
-            if normal_sync && full && s.proof_owner.is_none()
+            if normal_sync
+                && full
+                && s.proof_owner.is_none()
                 && self.params.protocol_version != ProtocolVersion::V081
             {
                 if !s.discovery.pool.holds_only_bootnode(self.peer_index) {
@@ -593,7 +600,9 @@ impl<P: PlatformRef> Conn<'_, P> {
             } else if !full {
                 self.full_tree_retry = None;
             }
-            !normal_sync || s.header_imports_paused || full
+            !normal_sync
+                || s.header_imports_paused
+                || full
                 || (s.proof_owner.is_some() && s.tree.len() + 1 >= s.max_blocks)
         };
         if !pause_imports && !self.imports.is_empty() {
@@ -639,8 +648,11 @@ impl<P: PlatformRef> Conn<'_, P> {
     /// Ends the connection once one of its deadlines has passed.
     async fn check_deadlines(&mut self, now: &P::Instant) -> Result<(), End> {
         if let Some(id) = InFlight::timed_out(&self.finality_diagnostic, now) {
-            let _ = self.connection.cancel_request(id, net::RequestError::Timeout);
-            self.manual_finality_failed(id, net::RequestError::Timeout).await?;
+            let _ = self
+                .connection
+                .cancel_request(id, net::RequestError::Timeout);
+            self.manual_finality_failed(id, net::RequestError::Timeout)
+                .await?;
             return Err(End::StreamTimeout);
         }
         if !self.handshaken && now.clone() - self.started.clone() >= TIMEOUT {
@@ -827,12 +839,23 @@ impl<P: PlatformRef> Conn<'_, P> {
             let progress = if self.capture_up0 && request.is_none() {
                 let address = self.peer_address.as_deref().unwrap_or("-");
                 self.connection.read_write_capturing_up0(
-                    stream.id, &rw.incoming_buffer, peer_fin, &mut output[..queueable], |frame| {
+                    stream.id,
+                    &rw.incoming_buffer,
+                    peer_fin,
+                    &mut output[..queueable],
+                    |frame| {
                         log!(
-                            self.platform, Debug, self.log_name, "jam-up0-capture",
+                            self.platform,
+                            Debug,
+                            self.log_name,
+                            "jam-up0-capture",
                             slot = self.peer_index,
                             direction = if frame.send { "send" } else { "receive" },
-                            message = if frame.handshake { "handshake" } else { "announcement" },
+                            message = if frame.handshake {
+                                "handshake"
+                            } else {
+                                "announcement"
+                            },
                             address = address,
                             includes_kind = frame.includes_kind,
                             wire = super::log::Hex(frame.wire)
@@ -840,7 +863,12 @@ impl<P: PlatformRef> Conn<'_, P> {
                     },
                 )
             } else {
-                self.connection.read_write(stream.id, &rw.incoming_buffer, peer_fin, &mut output[..queueable])
+                self.connection.read_write(
+                    stream.id,
+                    &rw.incoming_buffer,
+                    peer_fin,
+                    &mut output[..queueable],
+                )
             };
             self.local_progress |= progress.read != 0
                 || progress.written != 0
@@ -898,16 +926,28 @@ impl<P: PlatformRef> Conn<'_, P> {
     /// Handles one event of the connection.
     async fn handle(&mut self, event: net::Event) -> Result<(), End> {
         match event {
-            net::Event::DiagnosticFinalityResponse { request_id, payload, request_wire, response_wire } => {
-                self.manual_finality_response(request_id, payload, request_wire, response_wire).await
+            net::Event::DiagnosticFinalityResponse {
+                request_id,
+                payload,
+                request_wire,
+                response_wire,
+            } => {
+                self.manual_finality_response(request_id, payload, request_wire, response_wire)
+                    .await
             }
             net::Event::RequestFailed { request_id, reason }
                 if InFlight::holds(&self.finality_diagnostic, Some(request_id)) =>
             {
                 self.manual_finality_failed(request_id, reason).await
             }
-            net::Event::DiagnosticStateResponse { request_id, response, request_wire, response_wire } => {
-                self.diagnostic_state_response(request_id, response, request_wire, response_wire).await
+            net::Event::DiagnosticStateResponse {
+                request_id,
+                response,
+                request_wire,
+                response_wire,
+            } => {
+                self.diagnostic_state_response(request_id, response, request_wire, response_wire)
+                    .await
             }
             net::Event::StateResponse {
                 request_id,
@@ -931,8 +971,14 @@ impl<P: PlatformRef> Conn<'_, P> {
             net::Event::BlockResponse { request_id, blocks } => {
                 self.block_response(request_id, blocks).await
             }
-            net::Event::DiagnosticBlockResponse { request_id, blocks, request_wire, response_wire } => {
-                self.diagnostic_block_response(request_id, blocks, request_wire, response_wire).await
+            net::Event::DiagnosticBlockResponse {
+                request_id,
+                blocks,
+                request_wire,
+                response_wire,
+            } => {
+                self.diagnostic_block_response(request_id, blocks, request_wire, response_wire)
+                    .await
             }
             net::Event::WarpResponse {
                 request_id,

@@ -737,7 +737,10 @@ fn feed(c: &mut Connection, id: SubstreamId, bytes: &[u8], width: usize) -> Vec<
 #[test]
 fn capture_up0_observes_original_frames_once_with_either_stream_opener() {
     let handshake_frame = frame(&handshake().encode());
-    let announcement = Announcement { header: block().header, final_: handshake().final_ };
+    let announcement = Announcement {
+        header: block().header,
+        final_: handshake().final_,
+    };
     let announcement_frame = frame(&announcement.encode(&tiny_params()));
     let malformed = frame(&[0xff]);
     for incoming in [false, true] {
@@ -751,7 +754,12 @@ fn capture_up0_observes_original_frames_once_with_either_stream_opener() {
         peer_handshake.extend(&handshake_frame);
         let mut local_handshake = if incoming { vec![] } else { vec![0] };
         local_handshake.extend(&handshake_frame);
-        let peer = [peer_handshake.clone(), announcement_frame.clone(), malformed.clone()].concat();
+        let peer = [
+            peer_handshake.clone(),
+            announcement_frame.clone(),
+            malformed.clone(),
+        ]
+        .concat();
         let mut output = Vec::new();
         let mut received = Vec::new();
         let mut sent = Vec::new();
@@ -768,14 +776,22 @@ fn capture_up0_observes_original_frames_once_with_either_stream_opener() {
         }
         assert_eq!(sent, [(true, !incoming, local_handshake.clone())]);
         assert_eq!(output, local_handshake);
-        assert_eq!(received, [
-            (true, incoming, peer_handshake),
-            (false, false, announcement_frame.clone()),
-            (false, false, malformed.clone()),
-        ]);
-        assert!(matches!(events.as_slice(), [
-            Event::HandshakeReceived(_), Event::Announcement(_), Event::ProtocolError(_),
-        ]));
+        assert_eq!(
+            received,
+            [
+                (true, incoming, peer_handshake),
+                (false, false, announcement_frame.clone()),
+                (false, false, malformed.clone()),
+            ]
+        );
+        assert!(matches!(
+            events.as_slice(),
+            [
+                Event::HandshakeReceived(_),
+                Event::Announcement(_),
+                Event::ProtocolError(_),
+            ]
+        ));
     }
 }
 

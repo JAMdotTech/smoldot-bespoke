@@ -17,7 +17,10 @@ use smoldot::jam::{
 };
 
 impl<P: PlatformRef> Conn<'_, P> {
-    fn diagnostic_block(&self, block: Block) -> Result<super::Ce128Diagnostic, smoldot::jam::codec::DecodeError> {
+    fn diagnostic_block(
+        &self,
+        block: Block,
+    ) -> Result<super::Ce128Diagnostic, smoldot::jam::codec::DecodeError> {
         let encoded_header = block.header.encode(self.params);
         let response_bytes = encoded_header.len() + block.body.len();
         let groups = smoldot::jam::codec::split_extrinsic(self.params, &block.body)?;
@@ -38,28 +41,45 @@ impl<P: PlatformRef> Conn<'_, P> {
         request_wire: Vec<u8>,
         response_wire: Vec<u8>,
     ) -> Result<(), End> {
-        let Some(r) = self.requested.take().filter(|r| r.id == id && r.tag.purpose == "diagnostic-ce128-probe") else {
+        let Some(r) = self
+            .requested
+            .take()
+            .filter(|r| r.id == id && r.tag.purpose == "diagnostic-ce128-probe")
+        else {
             return Err(End::UnexpectedResponse);
         };
         let elapsed_ms = u64::try_from(elapsed_ms(self.platform, &r.queued)).unwrap_or(u64::MAX);
-        let blocks = blocks.map_err(|error| alloc::format!("{error:?}")).and_then(|blocks| {
-            blocks.into_iter().map(|block| self.diagnostic_block(block)
-                .map_err(|error| alloc::format!("{error:?}"))).collect()
-        });
+        let blocks = blocks
+            .map_err(|error| alloc::format!("{error:?}"))
+            .and_then(|blocks| {
+                blocks
+                    .into_iter()
+                    .map(|block| {
+                        self.diagnostic_block(block)
+                            .map_err(|error| alloc::format!("{error:?}"))
+                    })
+                    .collect()
+            });
         event!(
-            self, "jam-diagnostic-ce128-ended",
-            slot = self.peer_index, req = r.tag.req,
+            self,
+            "jam-diagnostic-ce128-ended",
+            slot = self.peer_index,
+            req = r.tag.req,
             outcome = if blocks.is_ok() { "ok" } else { "malformed" },
-            hash = Hex(&r.expected.hash), elapsed_ms = elapsed_ms
+            hash = Hex(&r.expected.hash),
+            elapsed_ms = elapsed_ms
         );
-        self.state.lock().await.complete_ce128_diagnostic(self.peer_index, Ok(super::Ce128Response::Exchange {
-            request: r.expected,
-            peer: self.peer_address.clone(),
-            elapsed_ms,
-            request_wire,
-            response_wire,
-            blocks,
-        }));
+        self.state.lock().await.complete_ce128_diagnostic(
+            self.peer_index,
+            Ok(super::Ce128Response::Exchange {
+                request: r.expected,
+                peer: self.peer_address.clone(),
+                elapsed_ms,
+                request_wire,
+                response_wire,
+                blocks,
+            }),
+        );
         Ok(())
     }
 
@@ -184,12 +204,17 @@ impl<P: PlatformRef> Conn<'_, P> {
                 Err(super::DiagnosticError::Malformed)
             } else {
                 let block = blocks.into_iter().next().unwrap();
-                self.diagnostic_block(block).ok()
+                self.diagnostic_block(block)
+                    .ok()
                     .filter(|block| block.target == request.hash)
                     .map(super::Ce128Response::Legacy)
                     .ok_or(super::DiagnosticError::Malformed)
             };
-            let outcome = if diagnostic.is_ok() { "ok" } else { "malformed" };
+            let outcome = if diagnostic.is_ok() {
+                "ok"
+            } else {
+                "malformed"
+            };
             self.state
                 .lock()
                 .await
@@ -619,7 +644,11 @@ impl<P: PlatformRef> Conn<'_, P> {
                 .release_ce128_diagnostic(self.peer_index);
             return Ok(());
         };
-        let tag = Tag::new(if probe.capture { "diagnostic-ce128-probe" } else { "diagnostic-ce128" });
+        let tag = Tag::new(if probe.capture {
+            "diagnostic-ce128-probe"
+        } else {
+            "diagnostic-ce128"
+        });
         event!(
             self,
             "jam-diagnostic-ce128-queued",

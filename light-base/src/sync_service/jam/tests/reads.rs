@@ -500,7 +500,10 @@ fn services_reads_check_range_shape_and_accept_empty_exact_responses() {
         for (entries, valid) in [
             (vec![(request.start, vec![1]), (request.end, vec![2])], true),
             (vec![(request.end, vec![]), (request.start, vec![])], false),
-            (vec![(request.start, vec![]), (request.start, vec![])], false),
+            (
+                vec![(request.start, vec![]), (request.start, vec![])],
+                false,
+            ),
             (vec![([0; 31], vec![])], false),
             (vec![(request.start, vec![0; 100])], false),
         ] {
@@ -510,7 +513,10 @@ fn services_reads_check_range_shape_and_accept_empty_exact_responses() {
                 reads.start_services(request.clone()),
                 Err(net::Error::Limit)
             ));
-            let response = StateResponse { nodes: vec![], entries };
+            let response = StateResponse {
+                nodes: vec![],
+                entries,
+            };
             reads.received(0, &response).unwrap();
             let result = rx.await.unwrap();
             if valid {
@@ -521,11 +527,20 @@ fn services_reads_check_range_shape_and_accept_empty_exact_responses() {
                 assert!(matches!(result, Err(StateReadError::Malformed)));
             }
         }
-        let exact = StateRequest { end: request.start, ..request };
+        let exact = StateRequest {
+            end: request.start,
+            ..request
+        };
         let rx = reads.start_services(exact.clone()).unwrap();
         assert_eq!(reads.reserve(0).as_ref(), Some(&exact));
         reads
-            .received(0, &StateResponse { nodes: vec![], entries: vec![] })
+            .received(
+                0,
+                &StateResponse {
+                    nodes: vec![],
+                    entries: vec![],
+                },
+            )
             .unwrap();
         assert!(rx.await.unwrap().unwrap().entries.is_empty());
     });
@@ -818,7 +833,13 @@ fn three_resets_without_code_in_a_row_end_the_connection() {
         let budget = (&mut FetchSize::default(), &mut None);
         let connection = fake_connection(&platform);
         let driver = drive_connection(
-            &platform, "codeless", &params, (0, None), &state, connection, budget,
+            &platform,
+            "codeless",
+            &params,
+            (0, None),
+            &state,
+            connection,
+            budget,
         );
         let end = within(10, "resets without a code", future::or(driver, reads)).await;
         assert_eq!(end.as_str(), "resets-without-code");

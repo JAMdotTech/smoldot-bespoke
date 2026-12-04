@@ -15,7 +15,11 @@ pub(super) struct Up0 {
 }
 
 impl Up0 {
-    pub(super) fn new(payload: &[u8], peer_kind: Option<u8>, max: usize) -> Result<Self, ProtocolError> {
+    pub(super) fn new(
+        payload: &[u8],
+        peer_kind: Option<u8>,
+        max: usize,
+    ) -> Result<Self, ProtocolError> {
         Ok(Self {
             writer: framing::Writer::new(peer_kind.is_none().then_some(0), payload, max)?,
             reader: framing::Reader::default(),
@@ -26,7 +30,9 @@ impl Up0 {
     }
 
     pub(super) fn write(
-        &mut self, output: &mut [u8], capture: &mut Option<&mut dyn FnMut(Up0Capture<'_>)>,
+        &mut self,
+        output: &mut [u8],
+        capture: &mut Option<&mut dyn FnMut(Up0Capture<'_>)>,
     ) -> usize {
         if let Some(capture) = capture.as_deref_mut() {
             self.writer.write_observed(output, |wire| {
@@ -54,20 +60,28 @@ impl Up0 {
         capture: &mut Option<&mut dyn FnMut(Up0Capture<'_>)>,
     ) -> Result<Option<Event>, ProtocolError> {
         let frame = if let Some(capture) = capture.as_deref_mut() {
-            self.reader.read_framed(input, limits.max_message_size)?.map(|mut wire| {
-                let kind = self.peer_kind.filter(|_| !self.handshake_received);
-                if let Some(kind) = kind {
-                    wire.try_reserve_exact(1).map_err(|_| ProtocolError::AllocationFailed)?;
-                    wire.insert(0, kind);
-                }
-                capture(Up0Capture {
-                    send: false, handshake: !self.handshake_received,
-                    includes_kind: kind.is_some(), wire: &wire,
-                });
-                Ok::<_, ProtocolError>((wire, 4 + usize::from(kind.is_some())))
-            }).transpose()?
+            self.reader
+                .read_framed(input, limits.max_message_size)?
+                .map(|mut wire| {
+                    let kind = self.peer_kind.filter(|_| !self.handshake_received);
+                    if let Some(kind) = kind {
+                        wire.try_reserve_exact(1)
+                            .map_err(|_| ProtocolError::AllocationFailed)?;
+                        wire.insert(0, kind);
+                    }
+                    capture(Up0Capture {
+                        send: false,
+                        handshake: !self.handshake_received,
+                        includes_kind: kind.is_some(),
+                        wire: &wire,
+                    });
+                    Ok::<_, ProtocolError>((wire, 4 + usize::from(kind.is_some())))
+                })
+                .transpose()?
         } else {
-            self.reader.read(input, limits.max_message_size)?.map(|payload| (payload, 0))
+            self.reader
+                .read(input, limits.max_message_size)?
+                .map(|payload| (payload, 0))
         };
         if let Some((bytes, offset)) = frame {
             let payload = &bytes[offset..];

@@ -6,16 +6,15 @@
 
 use super::{
     Ce129RangeDiagnostic, DiagnosticError, MAX_PEERS, PEER_STATE_FALLBACK_MAX_LAG, PeerStateTarget,
-    STATE_READ_BYTES, ServicesStateRange,
-    State,
+    STATE_READ_BYTES, ServicesStateRange, State,
     connection::{Conn, InFlight},
     log::{
         End, Hex, Keys, Opt, Tag, Token, event, read_purpose, request_ended, state_response_bytes,
         trust_str,
     },
 };
-use alloc::vec::Vec;
 use crate::{log, platform::PlatformRef};
+use alloc::vec::Vec;
 use smoldot::jam::{
     net,
     trie::{self, StateRequest, StateResponse, VerifiedRange},
@@ -325,7 +324,10 @@ impl StateReads {
     pub(super) fn release(&mut self, peer: usize, transient: bool) {
         if self.owner == Some(peer) {
             self.owner = None;
-            if matches!(self.pending.as_ref(), Some(PendingStateRead::DiagnosticRange(..))) {
+            if matches!(
+                self.pending.as_ref(),
+                Some(PendingStateRead::DiagnosticRange(..))
+            ) {
                 self.pending.take().unwrap().unavailable();
                 return;
             }
@@ -387,8 +389,8 @@ impl StateReads {
                 // the explicitly caveated explorer method. It still accepts no
                 // ambiguous range: the response must contain exactly its one
                 // requested key.
-                let matches_request = response.entries.len() == 1
-                    && response.entries[0].0 == read.request.start;
+                let matches_request =
+                    response.entries.len() == 1 && response.entries[0].0 == read.request.start;
                 let Some(PendingStateRead::PeerAttested(read, tx)) = self.pending.take() else {
                     return Err(trie::ProofError::InvalidRange);
                 };
@@ -435,7 +437,9 @@ impl StateReads {
     }
 
     pub(super) fn pending_canceled(&self) -> bool {
-        self.pending.as_ref().is_some_and(PendingStateRead::canceled)
+        self.pending
+            .as_ref()
+            .is_some_and(PendingStateRead::canceled)
     }
 }
 
@@ -443,7 +447,10 @@ impl StateReads {
 // an empty or short response does not prove absence or range coverage.
 fn services_response_matches(request: &StateRequest, response: &StateResponse) -> bool {
     if response.entries.len() > MAX_SERVICES_STATE_ENTRIES
-        || response.entries.windows(2).any(|entries| entries[0].0 >= entries[1].0)
+        || response
+            .entries
+            .windows(2)
+            .any(|entries| entries[0].0 >= entries[1].0)
     {
         return false;
     }
@@ -478,7 +485,9 @@ impl State {
             && self.peer_state_anchor.is_none_or(|live| {
                 live.slot.saturating_sub(anchor.slot) <= PEER_STATE_FALLBACK_MAX_LAG
             })
-            && !anchors.iter().any(|existing| existing.header == anchor.header)
+            && !anchors
+                .iter()
+                .any(|existing| existing.header == anchor.header)
         {
             anchors.push(anchor);
         }
@@ -516,7 +525,9 @@ impl State {
             && self.peer_attested_target.is_none_or(|live| {
                 live.slot.saturating_sub(target.slot) <= PEER_STATE_FALLBACK_MAX_LAG
             })
-            && !targets.iter().any(|existing| existing.block == target.block)
+            && !targets
+                .iter()
+                .any(|existing| existing.block == target.block)
         {
             targets.push(target);
         }
@@ -586,39 +597,60 @@ impl<P: PlatformRef> Conn<'_, P> {
         request_wire: Vec<u8>,
         response_wire: Vec<u8>,
     ) -> Result<(), End> {
-        let Some(flight) = self.state_requested.take().filter(|flight| {
-            flight.id == id && flight.tag.purpose == RANGE_DIAGNOSTIC
-        }) else {
+        let Some(flight) = self
+            .state_requested
+            .take()
+            .filter(|flight| flight.id == id && flight.tag.purpose == RANGE_DIAGNOSTIC)
+        else {
             return Err(End::UnexpectedResponse);
         };
         let mut state = self.state.lock().await;
         if state.reads.owner != Some(self.peer_index) {
             return Err(End::UnexpectedResponse);
         }
-        let Some(PendingStateRead::DiagnosticRange(request, tx)) = state.reads.pending.take() else {
+        let Some(PendingStateRead::DiagnosticRange(request, tx)) = state.reads.pending.take()
+        else {
             return Err(End::UnexpectedResponse);
         };
         state.reads.owner = None;
         drop(state);
-        let response = response.map_err(|error| alloc::format!("{error:?}")).and_then(|response| {
-            if response.entries.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
-                return Err("entries are not in strictly increasing key order".into());
-            }
-            if response.entries.iter().any(|(key, _)| *key < request.start || *key > request.end) {
-                return Err("entry outside the inclusive requested range".into());
-            }
-            let mut seen = alloc::collections::BTreeSet::new();
-            if response.nodes.iter().any(|node| !seen.insert(node)) {
-                return Err("duplicate boundary node".into());
-            }
-            // JAMNP-S permits one key/value pair to exceed the requested size.
-            if response.entries.len() != 1 && response_wire.len().saturating_sub(8) > request.max_size as usize {
-                return Err("encoded response exceeds requested maximum size".into());
-            }
-            Ok(response)
-        });
+        let response = response
+            .map_err(|error| alloc::format!("{error:?}"))
+            .and_then(|response| {
+                if response
+                    .entries
+                    .windows(2)
+                    .any(|pair| pair[0].0 >= pair[1].0)
+                {
+                    return Err("entries are not in strictly increasing key order".into());
+                }
+                if response
+                    .entries
+                    .iter()
+                    .any(|(key, _)| *key < request.start || *key > request.end)
+                {
+                    return Err("entry outside the inclusive requested range".into());
+                }
+                let mut seen = alloc::collections::BTreeSet::new();
+                if response.nodes.iter().any(|node| !seen.insert(node)) {
+                    return Err("duplicate boundary node".into());
+                }
+                // JAMNP-S permits one key/value pair to exceed the requested size.
+                if response.entries.len() != 1
+                    && response_wire.len().saturating_sub(8) > request.max_size as usize
+                {
+                    return Err("encoded response exceeds requested maximum size".into());
+                }
+                Ok(response)
+            });
         let outcome = if response.is_ok() { "ok" } else { "malformed" };
-        request_ended!(self, "jam-state-request-ended", flight, outcome, bytes = response_wire.len());
+        request_ended!(
+            self,
+            "jam-state-request-ended",
+            flight,
+            outcome,
+            bytes = response_wire.len()
+        );
         let _ = tx.send(Ok(Ce129RangeDiagnostic {
             request,
             peer: self.peer_address.clone(),
@@ -645,13 +677,12 @@ impl<P: PlatformRef> Conn<'_, P> {
         let entries = response.entries.len();
         let nodes = response.nodes.len();
         let bytes = state_response_bytes(&response);
-        if let Err(error) = self
-            .state
-            .lock()
-            .await
-            .reads
-            .received_with_wire(self.peer_index, &response, request_wire, response_wire)
-        {
+        if let Err(error) = self.state.lock().await.reads.received_with_wire(
+            self.peer_index,
+            &response,
+            request_wire,
+            response_wire,
+        ) {
             request_ended!(
                 self,
                 "jam-state-request-ended",
@@ -692,7 +723,8 @@ impl<P: PlatformRef> Conn<'_, P> {
                 if state.reads.owner != Some(self.peer_index) {
                     return Err(End::UnexpectedResponse);
                 }
-                let Some(PendingStateRead::DiagnosticRange(_, tx)) = state.reads.pending.take() else {
+                let Some(PendingStateRead::DiagnosticRange(_, tx)) = state.reads.pending.take()
+                else {
                     return Err(End::UnexpectedResponse);
                 };
                 state.reads.owner = None;

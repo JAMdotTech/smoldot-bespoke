@@ -690,14 +690,22 @@ impl Connection {
 
     /// Drives the same protocol state machine, reporting complete UP0 frames synchronously.
     pub fn read_write_capturing_up0(
-        &mut self, id: SubstreamId, input: &[u8], peer_fin: bool, output: &mut [u8],
+        &mut self,
+        id: SubstreamId,
+        input: &[u8],
+        peer_fin: bool,
+        output: &mut [u8],
         mut capture: impl FnMut(Up0Capture<'_>),
     ) -> Progress {
         self.read_write_inner(id, input, peer_fin, output, &mut Some(&mut capture))
     }
 
     fn read_write_inner(
-        &mut self, id: SubstreamId, input: &[u8], peer_fin: bool, output: &mut [u8],
+        &mut self,
+        id: SubstreamId,
+        input: &[u8],
+        peer_fin: bool,
+        output: &mut [u8],
         capture: &mut Option<&mut dyn FnMut(Up0Capture<'_>)>,
     ) -> Progress {
         let mut progress = Progress::default();
@@ -747,7 +755,13 @@ impl Connection {
             Stream::Incoming => Ok(None),
             Stream::Up0(up) => {
                 progress.written = up.write(output, capture);
-                up.read(&mut remaining, peer_fin, &self.params, &self.limits, capture)
+                up.read(
+                    &mut remaining,
+                    peer_fin,
+                    &self.params,
+                    &self.limits,
+                    capture,
+                )
             }
             Stream::Ce130(ce) => {
                 progress.written = ce.writer.write(output);

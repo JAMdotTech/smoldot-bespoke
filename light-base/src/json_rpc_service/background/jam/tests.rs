@@ -330,14 +330,23 @@ fn ce128_diagnostic_json_returns_header_bytes_and_preserves_total_response_size(
         parent: [0x22; 32],
         returned_slot: 17,
         encoded_header: vec![0x00, 0xa5, 0xff],
-        encoded_extrinsics: [vec![0], vec![1, 0, 0, 0, 0, 1, 0xff], vec![0], vec![0], vec![0; 3]],
+        encoded_extrinsics: [
+            vec![0],
+            vec![1, 0, 0, 0, 0, 1, 0xff],
+            vec![0],
+            vec![0],
+            vec![0; 3],
+        ],
         response_bytes: 16,
     });
     assert_eq!(response["encodedHeader"], serde_json::json!("0x00a5ff"));
-    assert_eq!(response["encodedExtrinsics"], serde_json::json!({
-        "tickets": "0x00", "preimages": "0x010000000001ff", "guarantees": "0x00",
-        "assurances": "0x00", "disputes": "0x000000",
-    }));
+    assert_eq!(
+        response["encodedExtrinsics"],
+        serde_json::json!({
+            "tickets": "0x00", "preimages": "0x010000000001ff", "guarantees": "0x00",
+            "assurances": "0x00", "disputes": "0x000000",
+        })
+    );
     assert_eq!(response["responseBytes"], serde_json::json!(16));
     assert_eq!(response["returnedSlot"], serde_json::json!(17));
 }

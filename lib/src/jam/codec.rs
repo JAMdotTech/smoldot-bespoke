@@ -632,10 +632,7 @@ pub(crate) fn skip_extrinsic(params: &Params, bytes: &[u8]) -> Result<usize, Dec
 
 /// Splits an exact block body into its encoded tickets, preimages, guarantees,
 /// assurances, and disputes. Each slice includes its original count prefixes.
-pub fn split_extrinsic<'a>(
-    params: &Params,
-    body: &'a [u8],
-) -> Result<[&'a [u8]; 5], DecodeError> {
+pub fn split_extrinsic<'a>(params: &Params, body: &'a [u8]) -> Result<[&'a [u8]; 5], DecodeError> {
     let ends = extrinsic_group_ends(params, body)?;
     if ends[4] != body.len() {
         return Err(DecodeError::TrailingBytes);
@@ -2145,7 +2142,10 @@ mod tests {
         assert_eq!(groups.concat(), body);
         let mut trailing = body.clone();
         trailing.push(0);
-        assert_eq!(split_extrinsic(&p, &trailing), Err(DecodeError::TrailingBytes));
+        assert_eq!(
+            split_extrinsic(&p, &trailing),
+            Err(DecodeError::TrailingBytes)
+        );
         assert_prefixes_rejected(&body, |b| skip_extrinsic(&p, b));
         let first = Block {
             header: header(),

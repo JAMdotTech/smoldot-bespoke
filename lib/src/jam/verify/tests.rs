@@ -61,10 +61,10 @@ fn gp081_decodes_captured_dev_block_with_tickets() {
 
     let fixture: serde_json::Value =
         serde_json::from_str(include_str!("fixtures/gp081-dev-genesis-child.json")).unwrap();
-    let spec = JamChainSpec::from_json_bytes(&serde_json::to_vec(&fixture["spec"]).unwrap()).unwrap();
+    let spec =
+        JamChainSpec::from_json_bytes(&serde_json::to_vec(&fixture["spec"]).unwrap()).unwrap();
     let response = json_bytes(&fixture["ce128_recent_payload"]);
-    let mut blocks =
-        Block::decode_sequence(spec.params(), &response, response.len(), 1).unwrap();
+    let mut blocks = Block::decode_sequence(spec.params(), &response, response.len(), 1).unwrap();
     assert_eq!(blocks.len(), 1);
     let block = blocks.pop().unwrap();
     assert_eq!(block.header.slot, 10_081_397);

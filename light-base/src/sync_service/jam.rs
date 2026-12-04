@@ -343,7 +343,11 @@ pub(crate) struct Ce128Request {
 }
 
 impl Ce128Request {
-    pub(crate) fn new(hash: Hash, direction: Option<u8>, max_blocks: Option<u32>) -> Result<Self, DiagnosticError> {
+    pub(crate) fn new(
+        hash: Hash,
+        direction: Option<u8>,
+        max_blocks: Option<u32>,
+    ) -> Result<Self, DiagnosticError> {
         let capture = direction.is_some() || max_blocks.is_some();
         let direction = match direction.unwrap_or(1) {
             0 => Direction::AscendingExclusive,
@@ -351,7 +355,11 @@ impl Ce128Request {
             _ => return Err(DiagnosticError::InvalidBlockDirection),
         };
         Ok(Self {
-            block: BlockRequest { hash, direction, max_blocks: max_blocks.unwrap_or(1) },
+            block: BlockRequest {
+                hash,
+                direction,
+                max_blocks: max_blocks.unwrap_or(1),
+            },
             capture,
         })
     }
@@ -414,13 +422,12 @@ enum InsertFailure {
 }
 
 impl State {
-    fn retain_peer_state_target(
-        &mut self,
-        block: Hash,
-        slot: u32,
-        source: PeerAttestationSource,
-    ) {
-        let target = PeerStateTarget { block, slot, source };
+    fn retain_peer_state_target(&mut self, block: Hash, slot: u32, source: PeerAttestationSource) {
+        let target = PeerStateTarget {
+            block,
+            slot,
+            source,
+        };
         let destination = match source {
             PeerAttestationSource::AnnouncedHead => &mut self.peer_attested_target,
             PeerAttestationSource::AdvertisedAvailability => &mut self.peer_availability_target,
@@ -725,9 +732,8 @@ enum ForegroundRequest {
         send_back: futures_channel::oneshot::Sender<Result<StateSnapshot, StateSnapshotError>>,
     },
     PeerAttestedStateSnapshot {
-        send_back: futures_channel::oneshot::Sender<
-            Result<PeerAttestedStateSnapshot, StateSnapshotError>,
-        >,
+        send_back:
+            futures_channel::oneshot::Sender<Result<PeerAttestedStateSnapshot, StateSnapshotError>>,
     },
     DiagnosticCe128 {
         request: Ce128Request,
@@ -761,7 +767,10 @@ impl JamSyncService {
             alloc::format!("jam-sync-{log_name}").into(),
             run(platform.clone(), log_name, config, from_foreground),
         );
-        Self { to_background, announcement_only }
+        Self {
+            to_background,
+            announcement_only,
+        }
     }
 
     pub(crate) fn announcement_only(&self) -> bool {
@@ -985,8 +994,10 @@ async fn read_state_snapshot(
                 state_root: anchor.root,
                 proof_header,
                 trust: anchor.trust,
-                entropy: codec::decode_entropy(&entropy).map_err(|_| StateSnapshotError::Malformed)?,
-                timeslot: codec::decode_slot(&timeslot).map_err(|_| StateSnapshotError::Malformed)?,
+                entropy: codec::decode_entropy(&entropy)
+                    .map_err(|_| StateSnapshotError::Malformed)?,
+                timeslot: codec::decode_slot(&timeslot)
+                    .map_err(|_| StateSnapshotError::Malformed)?,
             })
         }
         .await;
@@ -1078,16 +1089,12 @@ async fn read_peer_attested_state_snapshot(
 
     for target in targets {
         let snapshot = async {
-            let entropy = peer_attested_static_state_read(
-                state,
-                peer_attested_singleton_read(&target, 6),
-            )
-            .await?;
-            let timeslot = peer_attested_static_state_read(
-                state,
-                peer_attested_singleton_read(&target, 11),
-            )
-            .await?;
+            let entropy =
+                peer_attested_static_state_read(state, peer_attested_singleton_read(&target, 6))
+                    .await?;
+            let timeslot =
+                peer_attested_static_state_read(state, peer_attested_singleton_read(&target, 11))
+                    .await?;
             if entropy.block != target.block
                 || entropy.slot != target.slot
                 || entropy.source != target.source
@@ -1165,11 +1172,16 @@ async fn read_services_ce129(
     state: &Arc<async_lock::Mutex<State>>,
     request: StateRequest,
 ) -> Result<ServicesStateRange, DiagnosticError> {
-    let rx = state.lock().await.reads.start_services(request).map_err(|error| match error {
-        net::Error::InvalidRequest => DiagnosticError::InvalidStateRange,
-        net::Error::Limit => DiagnosticError::StateReadBusy,
-        _ => DiagnosticError::Unavailable,
-    })?;
+    let rx = state
+        .lock()
+        .await
+        .reads
+        .start_services(request)
+        .map_err(|error| match error {
+            net::Error::InvalidRequest => DiagnosticError::InvalidStateRange,
+            net::Error::Limit => DiagnosticError::StateReadBusy,
+            _ => DiagnosticError::Unavailable,
+        })?;
     rx.await
         .map_err(|_| DiagnosticError::Unavailable)?
         .map_err(|error| match error {
@@ -1287,7 +1299,8 @@ async fn run<P: PlatformRef>(
                 } => {
                     let state = state.clone();
                     platform.spawn_task("jam-diagnostic-ce129".into(), async move {
-                        let _ = send_back.send(read_ce129_diagnostic(&state, block, state_key).await);
+                        let _ =
+                            send_back.send(read_ce129_diagnostic(&state, block, state_key).await);
                     });
                 }
                 ForegroundRequest::FinalityDiagnostic { request, send_back } => {
@@ -1298,7 +1311,9 @@ async fn run<P: PlatformRef>(
                         let _ = send_back.send(Err(DiagnosticError::FinalityDiagnosticBusy));
                     } else {
                         state.manual_finality = Some(PendingFinalityDiagnostic {
-                            request, owner: None, send_back,
+                            request,
+                            owner: None,
+                            send_back,
                         });
                     }
                 }
@@ -1306,7 +1321,11 @@ async fn run<P: PlatformRef>(
                     if request.start > request.end {
                         let _ = send_back.send(Err(DiagnosticError::InvalidStateRange));
                     } else {
-                        state.lock().await.reads.start_diagnostic_range(request, send_back);
+                        state
+                            .lock()
+                            .await
+                            .reads
+                            .start_diagnostic_range(request, send_back);
                     }
                 }
                 ForegroundRequest::ServicesCe129 { request, send_back } => {

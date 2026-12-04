@@ -212,24 +212,50 @@ fn capture_up0_emits_only_opted_in_passive_wire_logs() {
             spec["announcement_only"] = json!(true);
             spec["capture_up0"] = json!(capture);
             let service = sync_service(&platform, &parse(&spec.to_string()));
-            until(|| platform.0.lock().unwrap().io.log_fields.iter().any(|(name, _)| name == "jam-announcement")).await;
+            until(|| {
+                platform
+                    .0
+                    .lock()
+                    .unwrap()
+                    .io
+                    .log_fields
+                    .iter()
+                    .any(|(name, _)| name == "jam-announcement")
+            })
+            .await;
             let control = platform.0.lock().unwrap();
-            let captures: Vec<_> = control.io.log_fields.iter()
-                .filter(|(name, _)| name == "jam-up0-capture").map(|(_, fields)| fields).collect();
+            let captures: Vec<_> = control
+                .io
+                .log_fields
+                .iter()
+                .filter(|(name, _)| name == "jam-up0-capture")
+                .map(|(_, fields)| fields)
+                .collect();
             if capture {
                 assert_eq!(captures.len(), 3);
                 for fields in &captures {
                     assert_eq!(fields["address"], "127.0.0.1:4433");
                     assert_eq!(fields["slot"], "0");
                 }
-                let outgoing = captures.iter().find(|fields| fields["direction"] == "send").unwrap();
+                let outgoing = captures
+                    .iter()
+                    .find(|fields| fields["direction"] == "send")
+                    .unwrap();
                 assert_eq!(outgoing["includes_kind"], "true");
                 assert_eq!(outgoing["message"], "handshake");
                 let fixture = fixture("messages/up0.json");
                 for part in ["handshake", "announcement"] {
-                    let fields = captures.iter().find(|fields| fields["direction"] == "receive" && fields["message"] == part).unwrap();
+                    let fields = captures
+                        .iter()
+                        .find(|fields| {
+                            fields["direction"] == "receive" && fields["message"] == part
+                        })
+                        .unwrap();
                     assert_eq!(fields["includes_kind"], "false");
-                    assert_eq!(fields["wire"], prefixed(bytes(&fixture[alloc::format!("{part}_frame_hex")])));
+                    assert_eq!(
+                        fields["wire"],
+                        prefixed(bytes(&fixture[alloc::format!("{part}_frame_hex")]))
+                    );
                 }
             } else {
                 assert!(captures.is_empty());
@@ -349,22 +375,38 @@ fn announcement_only_serves_explicit_ce129_range_once_and_retains_malformed_evid
         let spec = parse(&spec.to_string());
         let service = sync_service(&platform, &spec);
         let request = smoldot::jam::trie::StateRequest {
-            block, start: [1; 31], end: [2; 31], max_size: 0,
+            block,
+            start: [1; 31],
+            end: [2; 31],
+            max_size: 0,
         };
         let entry = [&request.start[..], &[1, 0xab]].concat();
         let valid = [framed(vec![0xaa; 64]), framed(entry)].concat();
         let bad = [framed(vec![]), framed(vec![0xff])].concat();
-        platform.0.lock().unwrap().io.state_responses =
-            [Ok(valid.clone()), Ok(bad.clone())].into();
+        platform.0.lock().unwrap().io.state_responses = [Ok(valid.clone()), Ok(bad.clone())].into();
         assert!(service.diagnostic_ce129(block, 1).await.is_err());
-        let services_request = smoldot::jam::trie::StateRequest { max_size: 4096, ..request.clone() };
+        let services_request = smoldot::jam::trie::StateRequest {
+            max_size: 4096,
+            ..request.clone()
+        };
         assert!(service.services_ce129(services_request).await.is_err());
         for (maximum, expected_wire) in [(0, valid), (u32::MAX, bad)] {
-            let request = smoldot::jam::trie::StateRequest { max_size: maximum, ..request.clone() };
-            let reply = within(10, "explicit passive CE129", service.diagnostic_ce129_range(request.clone()))
-                .await.unwrap();
+            let request = smoldot::jam::trie::StateRequest {
+                max_size: maximum,
+                ..request.clone()
+            };
+            let reply = within(
+                10,
+                "explicit passive CE129",
+                service.diagnostic_ce129_range(request.clone()),
+            )
+            .await
+            .unwrap();
             assert_eq!(reply.request, request);
-            assert_eq!(reply.request_wire, [vec![129], framed(request.encode().to_vec())].concat());
+            assert_eq!(
+                reply.request_wire,
+                [vec![129], framed(request.encode().to_vec())].concat()
+            );
             assert_eq!(reply.response_wire, expected_wire);
             if maximum == 0 {
                 let response = reply.response.unwrap();
@@ -390,14 +432,22 @@ fn announcement_only_manual_grandpa_requests_capture_without_importing_or_finali
         let corpus_spec = parse(&corpus["spec"].to_string());
         let params = corpus_spec.params();
         let limits = smoldot::jam::finality::Limits {
-            max_bytes: FRAME_BYTES, max_ancestry_headers: 64, max_ancestry_steps: 4096,
+            max_bytes: FRAME_BYTES,
+            max_ancestry_headers: 64,
+            max_ancestry_steps: 4096,
         };
         let proof = bytes(&corpus["justifications"][0]);
-        let decoded = smoldot::jam::finality::Justification::decode(params, &proof, limits).unwrap();
+        let decoded =
+            smoldot::jam::finality::Justification::decode(params, &proof, limits).unwrap();
         let hash = decoded.target().hash;
         let set = decoded.set_id();
-        let header = corpus["headers"].as_array().unwrap().iter().map(bytes)
-            .find(|header| smoldot::jam::codec::header_hash(header) == hash).unwrap();
+        let header = corpus["headers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(bytes)
+            .find(|header| smoldot::jam::codec::header_hash(header) == hash)
+            .unwrap();
         let warp = framed([vec![1], header, proof.clone()].concat());
         let proof = framed(proof);
         let empty_warp = framed(vec![0]);
@@ -412,24 +462,47 @@ fn announcement_only_manual_grandpa_requests_capture_without_importing_or_finali
         let spec = parse(&raw.to_string());
         let service = sync_service(&platform, &spec);
         let request = net::FinalityRequest::Justification(hash);
-        let capture = within(10, "explicit CE130", service.diagnostic_finality(request)).await.unwrap();
-        assert_eq!(capture.request_wire, [vec![130], framed(hash.to_vec())].concat());
+        let capture = within(10, "explicit CE130", service.diagnostic_finality(request))
+            .await
+            .unwrap();
+        assert_eq!(
+            capture.request_wire,
+            [vec![130], framed(hash.to_vec())].concat()
+        );
         assert_eq!(capture.response_wire, proof);
         assert_eq!(capture.proofs.unwrap()[0].target().hash, hash);
         let request = net::FinalityRequest::Warp(set);
-        let capture = within(10, "explicit CE153 fragment", service.diagnostic_finality(request)).await.unwrap();
+        let capture = within(
+            10,
+            "explicit CE153 fragment",
+            service.diagnostic_finality(request),
+        )
+        .await
+        .unwrap();
         assert_eq!(capture.response_wire, warp);
         assert_eq!(capture.proofs.unwrap()[0].set_id(), set);
         let request = net::FinalityRequest::Warp(u32::MAX);
-        let capture = within(10, "explicit CE153", service.diagnostic_finality(request)).await.unwrap();
-        assert_eq!(capture.request_wire, [vec![153], framed(u32::MAX.to_le_bytes().to_vec())].concat());
+        let capture = within(10, "explicit CE153", service.diagnostic_finality(request))
+            .await
+            .unwrap();
+        assert_eq!(
+            capture.request_wire,
+            [vec![153], framed(u32::MAX.to_le_bytes().to_vec())].concat()
+        );
         assert_eq!(capture.response_wire, empty_warp);
         assert!(capture.proofs.unwrap().is_empty());
         let missing = net::FinalityRequest::Justification([0x33; 32]);
-        assert!(matches!(service.diagnostic_finality(missing).await,
-            Err(DiagnosticError::FinalityDiagnosticTransport(net::RequestError::NoData))));
+        assert!(matches!(
+            service.diagnostic_finality(missing).await,
+            Err(DiagnosticError::FinalityDiagnosticTransport(
+                net::RequestError::NoData
+            ))
+        ));
         let snapshot = service.subscribe_all(16, false).await;
-        assert_eq!(snapshot.finalized_block_scale_encoded_header, spec.genesis_header().encode(spec.params()));
+        assert_eq!(
+            snapshot.finalized_block_scale_encoded_header,
+            spec.genesis_header().encode(spec.params())
+        );
         assert!(snapshot.non_finalized_blocks_ancestry_order.is_empty());
         let control = platform.0.lock().unwrap();
         assert_eq!(control.io.proof_requests, [hash, [0x33; 32]]);

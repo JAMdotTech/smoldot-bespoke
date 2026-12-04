@@ -89,7 +89,10 @@ fn rpc_snapshot_with(
                             elapsed_ms: 17,
                             request_wire: [vec![129], framed(request.encode().to_vec())].concat(),
                             response_wire: vec![0; 8],
-                            response: Ok(smoldot::jam::trie::StateResponse { entries: vec![], nodes: vec![] }),
+                            response: Ok(smoldot::jam::trie::StateResponse {
+                                entries: vec![],
+                                nodes: vec![],
+                            }),
                             request,
                         };
                         let _ = send_back.send(Ok(reply));
@@ -157,14 +160,17 @@ fn rpc_capabilities_reports_local_operations_for_the_selected_mode() {
         assert_eq!(reply["result"]["schemaVersion"], 1);
         assert_eq!(reply["result"]["pinBootnode"], true);
         assert_eq!(reply["result"]["offlineTransport"], true);
-        assert_eq!(reply["result"]["operations"], json!([
-            { "code": "UP0", "operation": "handshake", "enabled": true },
-            { "code": "UP0", "operation": "receive-announcements", "enabled": true },
-            { "code": "CE128", "operation": "initiate", "enabled": true },
-            { "code": "CE129", "operation": "initiate", "enabled": true },
-            { "code": "CE130", "operation": "initiate", "enabled": false },
-            { "code": "CE153", "operation": "initiate", "enabled": false }
-        ]));
+        assert_eq!(
+            reply["result"]["operations"],
+            json!([
+                { "code": "UP0", "operation": "handshake", "enabled": true },
+                { "code": "UP0", "operation": "receive-announcements", "enabled": true },
+                { "code": "CE128", "operation": "initiate", "enabled": true },
+                { "code": "CE129", "operation": "initiate", "enabled": true },
+                { "code": "CE130", "operation": "initiate", "enabled": false },
+                { "code": "CE153", "operation": "initiate", "enabled": false }
+            ])
+        );
     });
 }
 
@@ -557,15 +563,32 @@ fn jam_rpc_answers_its_methods_and_nothing_else() {
         let block = prefixed([0x44; 32]);
         let start = prefixed([0x11; 31]);
         let end = prefixed([0xff; 31]);
-        assert_eq!(rpc_call(&frontend, "jamDiagnostics_unstable_finalityRequest",
-            json!([153, u32::MAX])).await["error"]["code"], -33014);
+        assert_eq!(
+            rpc_call(
+                &frontend,
+                "jamDiagnostics_unstable_finalityRequest",
+                json!([153, u32::MAX])
+            )
+            .await["error"]["code"],
+            -33014
+        );
         for invalid in [json!([153, -1]), json!([130, "0x12"]), json!([149, 0])] {
-            assert_eq!(rpc_call(&frontend, "jamDiagnostics_unstable_finalityRequest",
-                invalid).await["error"]["code"], -32602);
+            assert_eq!(
+                rpc_call(
+                    &frontend,
+                    "jamDiagnostics_unstable_finalityRequest",
+                    invalid
+                )
+                .await["error"]["code"],
+                -32602
+            );
         }
         let response = rpc_call(
-            &frontend, "jamDiagnostics_unstable_ce129Range", json!([block, start, end, u32::MAX]),
-        ).await;
+            &frontend,
+            "jamDiagnostics_unstable_ce129Range",
+            json!([block, start, end, u32::MAX]),
+        )
+        .await;
         let result = &response["result"];
         assert_eq!(result["blockHash"], block);
         assert_eq!(result["startKey"], start);
@@ -576,7 +599,13 @@ fn jam_rpc_answers_its_methods_and_nothing_else() {
         assert!(result["decodeError"].is_null());
         assert_eq!(result["wire"]["request"]["byteLength"], 103);
         assert_eq!(result["wire"]["response"]["hex"], "0x0000000000000000");
-        assert_eq!(result["wire"]["response"]["frames"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            result["wire"]["response"]["frames"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
         assert_eq!(
             rpc_call(
                 &frontend,

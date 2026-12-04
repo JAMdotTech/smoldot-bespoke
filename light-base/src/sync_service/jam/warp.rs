@@ -262,9 +262,7 @@ impl State {
         if self.reads.owner.is_none() && self.discovery.read.take().is_some() {
             self.discovery.due = false;
         }
-        if self.reads.owner.is_none()
-            && self.reads.pending_canceled()
-        {
+        if self.reads.owner.is_none() && self.reads.pending_canceled() {
             self.reads.pending = None;
         }
         if self.stopped
