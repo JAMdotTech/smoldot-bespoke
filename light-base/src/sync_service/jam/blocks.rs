@@ -57,11 +57,11 @@ impl<P: PlatformRef> Conn<'_, P> {
             .as_ref()
             .and_then(|pending| pending.request.projection);
         if let Some(projection) = projection {
-            let peer_knows_anchor = self
-                .advertised
-                .as_ref()
-                .is_some_and(|head| head.hash == r.expected.hash)
-                || self.advertised_leaves.contains(&r.expected.hash);
+            let peer_knows_anchor = smoldot::jam::requests::advertised_tip(
+                &r.expected.hash,
+                self.advertised.as_ref().map(|head| &head.hash),
+                &self.advertised_leaves,
+            );
             // A successful network decode established framing, FIN, count and ancestry.
             // Slice the captured payload itself so no header or body is re-encoded.
             let result = blocks

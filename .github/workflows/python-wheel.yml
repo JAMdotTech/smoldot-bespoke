@@ -5,12 +5,18 @@ on:
   workflow_dispatch:
   push:
     branches: ['**']
+    # Promote the wheel and browser bundle from the same commit.
     paths:
+      - 'Cargo.*'
       - 'lib/**'
+      - 'light-base/**'
+      - 'wasm-node/**'
       - 'bindings/python/**'
       - 'contracts/jam-ce128/**'
       - 'tools/jam-request-tests/**'
+      - 'tools/observatory-browser/**'
       - 'tools/check-python-wheel.py'
+      - '.github/workflows/observatory-browser.yml'
       - '.github/workflows/python-wheel.yml'
 
 permissions:

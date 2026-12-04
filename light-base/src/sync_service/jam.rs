@@ -397,9 +397,15 @@ pub(crate) struct Ce129RangeDiagnostic {
     pub request: StateRequest,
     pub peer: Option<String>,
     pub elapsed_ms: u64,
-    pub response: Result<trie::StateResponse, net::ProtocolError>,
+    pub response: Result<trie::StateResponse, Ce129RangeError>,
     pub request_wire: Vec<u8>,
     pub response_wire: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Ce129RangeError {
+    pub kind: net::ProtocolError,
+    pub diagnostic: String,
 }
 
 /// A completed exact-key CE129 diagnostic. The target is supplied by the
@@ -519,10 +525,14 @@ impl State {
         if self.announcement_only && !request.capture {
             return Err(DiagnosticError::Unavailable);
         }
-        if self.peer_count == 0 {
+        if self.peer_count == 0 && request.projection.is_some() {
             return Err(DiagnosticError::Unavailable);
         }
-        if self.diagnostic_ce128.as_ref().is_some_and(|p| p.owner.is_none() && p.send_back.is_canceled()) {
+        if self
+            .diagnostic_ce128
+            .as_ref()
+            .is_some_and(|p| p.owner.is_none() && p.send_back.is_canceled())
+        {
             self.diagnostic_ce128 = None;
         }
         if self.diagnostic_ce128.is_some() {
@@ -540,7 +550,11 @@ impl State {
     /// Reserves the user-requested CE128 probe for one connected peer. A
     /// failed attempt completes the diagnostic rather than changing sync.
     pub(super) fn reserve_ce128_diagnostic(&mut self, peer: usize) -> Option<Ce128Request> {
-        if self.diagnostic_ce128.as_ref().is_some_and(|p| p.owner.is_none() && p.send_back.is_canceled()) {
+        if self
+            .diagnostic_ce128
+            .as_ref()
+            .is_some_and(|p| p.owner.is_none() && p.send_back.is_canceled())
+        {
             self.diagnostic_ce128 = None;
         }
         let pending = self.diagnostic_ce128.as_mut()?;
@@ -772,6 +786,7 @@ enum ForegroundRequest {
     },
     DiagnosticCe129Range {
         request: StateRequest,
+        public: bool,
         send_back: futures_channel::oneshot::Sender<Result<Ce129RangeDiagnostic, DiagnosticError>>,
     },
     FinalityDiagnostic {
@@ -897,10 +912,15 @@ impl JamSyncService {
     pub(crate) async fn diagnostic_ce129_range(
         &self,
         request: StateRequest,
+        public: bool,
     ) -> Result<Ce129RangeDiagnostic, DiagnosticError> {
         let (send_back, rx) = futures_channel::oneshot::channel();
         self.to_background
-            .send(ForegroundRequest::DiagnosticCe129Range { request, send_back })
+            .send(ForegroundRequest::DiagnosticCe129Range {
+                request,
+                public,
+                send_back,
+            })
             .await
             .map_err(|_| DiagnosticError::Unavailable)?;
         rx.await.unwrap_or(Err(DiagnosticError::Unavailable))
@@ -1219,7 +1239,11 @@ async fn run<P: PlatformRef>(
     rx: async_channel::Receiver<ForegroundRequest>,
 ) {
     // Slots keep their index for life; only their candidate changes.
-    let slots = if config.peers.is_empty() && config.genesis.is_empty() { 0 } else { MAX_PEERS };
+    let slots = if config.peers.is_empty() && config.genesis.is_empty() {
+        0
+    } else {
+        MAX_PEERS
+    };
     let pool = Pool::new(
         config.peers,
         config.genesis,
@@ -1310,12 +1334,21 @@ async fn run<P: PlatformRef>(
                 }
                 ForegroundRequest::DiagnosticCe128 { request, send_back } => {
                     let state = state.clone();
-                    let timeout = platform.sleep(TIMEOUT);
+                    let timeout = request
+                        .projection
+                        .is_some()
+                        .then(|| platform.sleep(TIMEOUT));
                     platform.spawn_task("jam-diagnostic-ce128".into(), async move {
-                        let result = future::or(read_ce128_diagnostic(&state, request), async {
-                            timeout.await;
-                            Err(DiagnosticError::BlockTransport(net::RequestError::Timeout))
-                        }).await;
+                        let read = read_ce128_diagnostic(&state, request);
+                        let result = if let Some(timeout) = timeout {
+                            future::or(read, async {
+                                timeout.await;
+                                Err(DiagnosticError::BlockTransport(net::RequestError::Timeout))
+                            })
+                            .await
+                        } else {
+                            read.await
+                        };
                         let _ = send_back.send(result);
                     });
                 }
@@ -1344,16 +1377,22 @@ async fn run<P: PlatformRef>(
                         });
                     }
                 }
-                ForegroundRequest::DiagnosticCe129Range { request, send_back } => {
+                ForegroundRequest::DiagnosticCe129Range {
+                    request,
+                    public,
+                    send_back,
+                } => {
                     if request.start > request.end {
                         let _ = send_back.send(Err(DiagnosticError::InvalidStateRange));
-                    } else {
-                        let (tx, rx) = futures_channel::oneshot::channel();
+                    } else if !public {
                         state
                             .lock()
                             .await
                             .reads
-                            .start_diagnostic_range(request, tx);
+                            .start_diagnostic_range(request, send_back);
+                    } else {
+                        let (tx, rx) = futures_channel::oneshot::channel();
+                        state.lock().await.reads.start_diagnostic_range(request, tx);
                         let timeout = platform.sleep(TIMEOUT);
                         platform.spawn_task("jam-ce129-range-result".into(), async move {
                             let result = future::or(
@@ -1362,7 +1401,8 @@ async fn run<P: PlatformRef>(
                                     timeout.await;
                                     Err(DiagnosticError::StateTransport(net::RequestError::Timeout))
                                 },
-                            ).await;
+                            )
+                            .await;
                             let _ = send_back.send(result);
                         });
                     }

@@ -376,18 +376,23 @@ fn public_requests_project_exact_block_and_state_payloads_through_rpc() {
         {
             let mut peer = platform.0.lock().unwrap();
             peer.responses.insert(hash, framed(block.clone()));
-            peer.io.state_responses.push_back(Ok([
-                framed(vec![0xaa; 64]), framed(entry.clone())
-            ].concat()));
+            peer.io
+                .state_responses
+                .push_back(Ok([framed(vec![0xaa; 64]), framed(entry.clone())].concat()));
         }
         let mut spec: Value = serde_json::from_str(&raw).unwrap();
         spec["announcement_only"] = json!(true);
         let mut client = RpcClient::new(&platform, &spec.to_string());
         for (kind, origin, item_key, expected) in [
-            (128, "peer", "blocks", &block), (154, "derived-from-ce128", "headers", &header)
+            (128, "peer", "blocks", &block),
+            (154, "derived-from-ce128", "headers", &header),
         ] {
-            let reply = client.call(&alloc::format!("jam_unstable_requestCe{kind}"),
-                json!([prefixed(hash), 1, u32::MAX])).await;
+            let reply = client
+                .call(
+                    &alloc::format!("jam_unstable_requestCe{kind}"),
+                    json!([prefixed(hash), 1, u32::MAX]),
+                )
+                .await;
             let result = &reply["result"];
             assert_eq!(result["origin"], origin, "{reply}");
             assert_eq!(result["requestedKind"], kind);
@@ -396,18 +401,39 @@ fn public_requests_project_exact_block_and_state_payloads_through_rpc() {
             assert_eq!(result[item_key], json!([prefixed(expected)]));
             assert_eq!(result["emptyReason"], Value::Null);
         }
-        let reply = client.call("jam_unstable_requestCe129",
-            json!([prefixed(hash), prefixed(key), prefixed([2; 31]), 0])).await;
-        assert_eq!(reply["result"], json!({
-            "origin":"peer", "requestedKind":129, "wireKind":129,
-            "payload":[prefixed([0xaa;64]), prefixed(entry)],
-            "nodes":[prefixed([0xaa;64])], "entries":[{"key":prefixed(key),"value":"0xab"}]
-        }), "{reply}");
+        let reply = client
+            .call(
+                "jam_unstable_requestCe129",
+                json!([prefixed(hash), prefixed(key), prefixed([2; 31]), 0]),
+            )
+            .await;
+        assert_eq!(
+            reply["result"],
+            json!({
+                "origin":"peer", "requestedKind":129, "wireKind":129,
+                "payload":[prefixed([0xaa;64]), prefixed(entry)],
+                "nodes":[prefixed([0xaa;64])], "entries":[{"key":prefixed(key),"value":"0xab"}]
+            }),
+            "{reply}"
+        );
         let peer = platform.0.lock().unwrap();
         assert_eq!(peer.requests.len(), 2);
-        assert!(peer.requests.iter().all(|request| request.hash == hash && request.max_blocks == u32::MAX));
+        assert!(
+            peer.requests
+                .iter()
+                .all(|request| request.hash == hash && request.max_blocks == u32::MAX)
+        );
         assert_eq!(peer.io.state_requests.len(), 1);
-        assert_eq!(peer.io.state_requests[0].max_size, 0);
+        assert_eq!(
+            peer.io.state_requests[0],
+            smoldot::jam::trie::StateRequest {
+                block: hash,
+                start: key,
+                end: [2; 31],
+                max_size: 0,
+            }
+            .encode()
+        );
     });
 }
 
@@ -443,7 +469,7 @@ fn announcement_only_serves_explicit_ce129_range_once_and_retains_malformed_evid
             let reply = within(
                 10,
                 "explicit passive CE129",
-                service.diagnostic_ce129_range(request.clone()),
+                service.diagnostic_ce129_range(request.clone(), false),
             )
             .await
             .unwrap();

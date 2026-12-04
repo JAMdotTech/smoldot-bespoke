@@ -82,7 +82,9 @@ fn rpc_snapshot_with(
                         assert_eq!(request, net::FinalityRequest::Warp(u32::MAX));
                         let _ = send_back.send(Err(DiagnosticError::Unavailable));
                     }
-                    ForegroundRequest::DiagnosticCe129Range { request, send_back } => {
+                    ForegroundRequest::DiagnosticCe129Range {
+                        request, send_back, ..
+                    } => {
                         assert_eq!(request.max_size, u32::MAX);
                         let reply = Ce129RangeDiagnostic {
                             peer: Some("192.0.2.1:40000".into()),

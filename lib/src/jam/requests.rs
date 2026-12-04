@@ -7,7 +7,7 @@ use super::{
     net::ProtocolError,
     params::Params,
     trie::{StateRequest, StateResponse},
-    types::{BlockRequest, Direction},
+    types::{BlockRequest, Direction, Hash},
 };
 use alloc::{collections::BTreeSet, vec::Vec};
 
@@ -46,8 +46,13 @@ pub fn block_spans<'a>(
     Ok(spans)
 }
 
-/// Describe an empty range without interpreting it as evidence of peer knowledge.
-/// Set `peer_knows_anchor` only from independent evidence from the responding peer.
+/// A finalized anchor with advertised descendants is known, but is not a tip.
+/// All evidence here must belong to the same responding connection.
+pub fn advertised_tip(anchor: &Hash, finalized: Option<&Hash>, leaves: &[Hash]) -> bool {
+    leaves.contains(anchor) || (leaves.is_empty() && finalized == Some(anchor))
+}
+
+/// Describe an empty range using independent tip evidence from the responding peer.
 pub fn empty_reason(
     request: &BlockRequest,
     count: usize,
@@ -101,6 +106,16 @@ mod tests {
         test_support::{header, tiny_params},
     };
     use alloc::vec;
+
+    #[test]
+    fn finalized_ancestor_of_a_leaf_is_not_an_advertised_tip() {
+        let finalized = [1; 32];
+        let leaf = [2; 32];
+        assert!(advertised_tip(&finalized, Some(&finalized), &[]));
+        assert!(!advertised_tip(&finalized, Some(&finalized), &[leaf]));
+        assert!(advertised_tip(&leaf, Some(&finalized), &[leaf]));
+        assert!(!advertised_tip(&leaf, None, &[]));
+    }
 
     #[test]
     fn original_blocks_and_headers_share_a_bounded_cursor() {

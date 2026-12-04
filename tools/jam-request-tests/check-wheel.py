@@ -8,7 +8,7 @@ import sys
 from zipfile import ZipFile
 
 import jam_explorer_jam_client as api
-from jam_explorer_jam_client import _native
+from jam_explorer_jam_client import _native, requests
 
 # Isolated Python deliberately excludes the script directory; admit only fixture helpers.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -20,7 +20,7 @@ def verify_installation(wheel):
     if not _native.__file__.endswith(tuple(EXTENSION_SUFFIXES)):
         raise AssertionError(f"Expected a compiled Python extension, got {_native.__file__}")
     with ZipFile(wheel) as archive:
-        for module in (api, _native):
+        for module in (api, requests, _native):
             installed = Path(module.__file__).resolve(strict=True)
             assert installed.is_relative_to(Path(sys.prefix).resolve()), installed
             assert installed.read_bytes() == archive.read(f"jam_explorer_jam_client/{installed.name}")
@@ -109,7 +109,7 @@ async def check(version):
                              protocol_version=version, request_timeout_ms=3000)
     try:
         for case in peer.cases:
-            before = len(peer.records)
+            before, opened, handshakes = len(peer.records), len(peer.started), peer.handshakes
             try:
                 await asyncio.to_thread(run_case, client, case)
             except Exception as error:
@@ -117,6 +117,9 @@ async def check(version):
             assert not peer.errors, peer.errors
             expected = [] if case.wire is None else [hexstr(case.wire)]
             assert peer.records[before:] == expected, f"{case.name}: wrong stream count or bytes"
+            assert peer.started[opened:] == ([] if case.wire is None else [case.wire[0]]), case.name
+            if case.wire is None:
+                assert peer.handshakes == handshakes, f"{case.name}: unexpected UP0 handshake"
         peer.finish()
         await compatibility(client, peer)
         peer.finish()

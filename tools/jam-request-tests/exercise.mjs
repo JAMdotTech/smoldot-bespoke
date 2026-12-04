@@ -79,7 +79,7 @@ async function run(fixture, version) {
     }
     for (const item of fixture.cases.filter(c => [130, 153].includes(c.kind))) await exerciseCase(call, item);
     const journal = await fetchJson('/journal');
-    assertEqual(journal, { handshakes: 0, records: [], errors: [] }, 'offline wire transcript');
+    assertEqual(journal, { handshakes: 0, started: [], records: [], errors: [] }, 'offline wire transcript');
   } finally {
     try { offlineChain?.remove(); } finally { await offline.terminate(); }
   }
@@ -95,6 +95,7 @@ async function run(fixture, version) {
       if (item.wire !== null) requests.push(item.wire);
       const observation = await fetchJson('/journal');
       assertEqual(observation.errors, [], item.name + ' peer errors');
+      assertEqual(observation.started, requests.map(r => parseInt(r.slice(2, 4), 16)), item.name + ' stream kinds');
       assertEqual(observation.records, requests, item.name + ' wire transcript');
     }
     return { version, profile: spec.protocol_version, cases: fixture.cases.length, exactStreams: requests.length };

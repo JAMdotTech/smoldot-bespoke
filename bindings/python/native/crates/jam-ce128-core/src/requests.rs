@@ -7,7 +7,7 @@ use super::{
 };
 use smoldot::jam::{
     net::{Event, ProtocolError, SubstreamKind},
-    requests::{block_spans, empty_reason, validate_state},
+    requests::{advertised_tip, block_spans, empty_reason, validate_state},
     trie::{StateRequest, StateResponse},
     types::BlockRequest,
 };
@@ -165,8 +165,11 @@ async fn exchange_in_session(
             };
             let spans = block_spans(&config.params()?, range, payload, config.max_response_bytes)
                 .map_err(protocol_error)?;
-            let known = session.anchor.peer_finalized_hash == range.hash
-                || session.peer_leaves.contains(&range.hash);
+            let known = advertised_tip(
+                &range.hash,
+                Some(&session.anchor.peer_finalized_hash),
+                &session.peer_leaves,
+            );
             let reason = empty_reason(range, spans.len(), known);
             let items: Vec<Vec<u8>> = spans
                 .into_iter()

@@ -143,8 +143,7 @@ fn public_state_json(
     range: sync_service::jam::Ce129RangeDiagnostic,
 ) -> Result<serde_json::Value, sync_service::jam::DiagnosticError> {
     use sync_service::jam::DiagnosticError;
-    let response = range.response
-    .map_err(|error| match error {
+    let response = range.response.map_err(|error| match error.kind {
         smoldot::jam::net::ProtocolError::MessageTooLarge
         | smoldot::jam::net::ProtocolError::AllocationFailed => {
             DiagnosticError::StateTransport(smoldot::jam::net::RequestError::ResponseTooLarge)
@@ -386,7 +385,7 @@ fn ce129_range_json(range: sync_service::jam::Ce129RangeDiagnostic) -> serde_jso
                 .collect::<Vec<_>>();
             (state_entries_json(decoded.entries), nodes, None)
         }
-        Err(error) => (Vec::new(), Vec::new(), Some(alloc::format!("{error:?}"))),
+        Err(error) => (Vec::new(), Vec::new(), Some(error.diagnostic)),
     };
     serde_json::json!({
         "message": "CE129",
@@ -1091,7 +1090,7 @@ pub(crate) async fn run_jam<P: PlatformRef>(
                             .platform
                             .spawn_task("jam-public-state-request".into(), async move {
                                 let response = match service
-                                    .diagnostic_ce129_range(request)
+                                    .diagnostic_ce129_range(request, true)
                                     .await
                                     .and_then(public_state_json)
                                 {
@@ -1219,7 +1218,8 @@ pub(crate) async fn run_jam<P: PlatformRef>(
                             "jam-diagnostic-ce129-range".into(),
                             async move {
                                 let response =
-                                    match sync_service.diagnostic_ce129_range(request).await {
+                                    match sync_service.diagnostic_ce129_range(request, false).await
+                                    {
                                         Ok(range) => {
                                             methods::Response::jamDiagnostics_unstable_ce129Range(
                                                 ce129_range_json(range),

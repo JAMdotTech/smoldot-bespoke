@@ -81,8 +81,9 @@ browser JSON takes `0x`-prefixed hex. All request fields in the table are requir
 Use direction `0` for children starting immediately after the anchor and `1`
 for the anchor followed by its parents. The count, size and set ID accept the
 full unsigned 32-bit range. Local receive budgets still bound the reply.
-CE129 results are peer-reported. Use the proof-verified Python API when your
-application has a trusted posterior root. CE154 downloads the full CE128 range
+CE129 preserves the peer's boundary-node order and checks the order and bounds
+of the returned keys. Use the proof-verified Python API when your application
+has a trusted posterior root. CE154 downloads the full CE128 range
 and checks header linkage. Short replies are valid. An empty ascending range
 can be indeterminate when the peer's knowledge of the anchor is unknown.
 

@@ -614,11 +614,40 @@ impl<P: PlatformRef> Conn<'_, P> {
         };
         state.reads.owner = None;
         drop(state);
-        let response = response.and_then(|response| {
-            let size = response_wire.len().checked_sub(8).ok_or(net::ProtocolError::UnexpectedFin)?;
-            smoldot::jam::requests::validate_state(&request, &response, size)?;
-            Ok(response)
-        });
+        let response = response
+            .map_err(|kind| super::Ce129RangeError {
+                diagnostic: alloc::format!("{kind:?}"),
+                kind,
+            })
+            .and_then(|response| {
+                let size = response_wire.len().saturating_sub(8);
+                smoldot::jam::requests::validate_state(&request, &response, size).map_err(
+                    |kind| {
+                        // Preserve the detailed errors exposed by the v0.1.0 diagnostic RPC.
+                        let diagnostic = if response.entries.windows(2).any(|p| p[0].0 >= p[1].0) {
+                            "entries are not in strictly increasing key order"
+                        } else if response
+                            .entries
+                            .iter()
+                            .any(|(key, _)| *key < request.start || *key > request.end)
+                        {
+                            "entry outside the inclusive requested range"
+                        } else if {
+                            let mut seen = alloc::collections::BTreeSet::new();
+                            response.nodes.iter().any(|node| !seen.insert(node))
+                        } {
+                            "duplicate boundary node"
+                        } else {
+                            "encoded response exceeds requested maximum size"
+                        };
+                        super::Ce129RangeError {
+                            kind,
+                            diagnostic: diagnostic.into(),
+                        }
+                    },
+                )?;
+                Ok(response)
+            });
         let outcome = if response.is_ok() { "ok" } else { "malformed" };
         request_ended!(
             self,
