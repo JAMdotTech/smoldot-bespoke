@@ -336,6 +336,7 @@ impl StateReads {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn received(
         &mut self,
         peer: usize,
@@ -344,9 +345,8 @@ impl StateReads {
         self.received_with_wire(peer, response, Vec::new(), Vec::new())
     }
 
-    /// As [`Self::received`], additionally retaining raw CE129 application
-    /// frames for the explicitly peer-attested diagnostic path. The verified
-    /// path intentionally ignores them.
+    /// Retains raw CE129 application frames for peer-attested diagnostics.
+    /// Verified reads use the decoded response.
     pub(super) fn received_with_wire(
         &mut self,
         peer: usize,
