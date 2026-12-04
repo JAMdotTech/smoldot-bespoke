@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/jam-ce128-core",
+    "crates/jam-client-py",
+]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.93"
+license = "GPL-3.0-or-later WITH Classpath-exception-2.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"

@@ -1,0 +1,112 @@
+name: Collector Python wheel
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  wheel:
+    name: Stable-ABI wheel on ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x64
+            runner: windows-2022
+          - platform: linux-x64
+            runner: ubuntu-24.04
+          - platform: macos-arm64
+            runner: macos-15
+    runs-on: ${{ matrix.runner }}
+    env:
+      RUSTUP_TOOLCHAIN: '1.93.0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Set up CPython 3.13
+        id: py313
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.13'
+      - name: Set up CPython 3.14
+        id: py314
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.14'
+      - name: Set up the CPython 3.12 build interpreter
+        id: py312
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
+      - name: Install build tools
+        shell: bash
+        run: |
+          rustup toolchain install 1.93.0 --profile minimal
+          python -m pip install maturin==1.16.0
+      - name: Test the locked native workspace
+        working-directory: bindings/python
+        env:
+          PYO3_PYTHON: ${{ steps.py312.outputs.python-path }}
+        run: cargo test --locked --workspace --manifest-path native/Cargo.toml
+      - name: Build the release wheel
+        working-directory: bindings/python
+        run: python -m maturin build --release --locked --interpreter python --out ../../target/wheels
+      - name: Verify the same installed wheel on CPython 3.12, 3.13 and 3.14
+        shell: python
+        env:
+          PY312: ${{ steps.py312.outputs.python-path }}
+          PY313: ${{ steps.py313.outputs.python-path }}
+          PY314: ${{ steps.py314.outputs.python-path }}
+        run: |
+          import hashlib
+          import json
+          import os
+          import platform
+          import subprocess
+          from pathlib import Path
+
+          def output(*args):
+              return subprocess.check_output(args, text=True).strip()
+
+          def sha256(path):
+              with path.open("rb") as stream:
+                  return hashlib.file_digest(stream, "sha256").hexdigest()
+
+          revision = output("git", "rev-parse", "HEAD")
+          if revision != os.environ["GITHUB_SHA"]:
+              raise RuntimeError(f"Unexpected fork revision {revision}")
+          directory = Path("target/wheels")
+          wheel, = directory.glob("*.whl")
+          digest = sha256(wheel)
+          versions = []
+          for name, minor in (("PY312", "3.12"), ("PY313", "3.13"), ("PY314", "3.14")):
+              python = os.environ[name]
+              version = output(python, "-I", "-c", "import platform; print(platform.python_version())")
+              if not version.startswith(minor + "."):
+                  raise RuntimeError(f"Expected CPython {minor}, received {version}")
+              subprocess.run([python, "-I", "tools/check-python-wheel.py", wheel], check=True)
+              versions.append(version)
+          if sha256(wheel) != digest:
+              raise RuntimeError("The wheel changed during its interpreter checks")
+          record = {
+              "fork": revision,
+              "wheel": wheel.name,
+              "wheel_sha256": digest,
+              "native_lock_sha256": sha256(Path("bindings/python/native/Cargo.lock")),
+              "rust": output("rustc", "--version", "--verbose"),
+              "maturin": output(os.environ["PY312"], "-m", "maturin", "--version"),
+              "build_python": platform.python_version(),
+              "tested_pythons": versions,
+              "platform": platform.platform(),
+              "machine": platform.machine(),
+          }
+          (directory / "provenance.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: collector-wheel-${{ matrix.platform }}-${{ github.sha }}
+          path: target/wheels/
+          if-no-files-found: error

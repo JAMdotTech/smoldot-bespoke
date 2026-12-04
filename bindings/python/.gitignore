@@ -1,0 +1,7 @@
+native/target/
+.venv*/
+__pycache__/
+*.pyd
+*.pdb
+*.so
+*.dylib

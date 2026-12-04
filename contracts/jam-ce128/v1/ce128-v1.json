@@ -1,0 +1,35 @@
+{
+  "format": "jam-explorer-jam-ce128",
+  "version": 1,
+  "transport": {
+    "stream_kind": 128,
+    "request_message_length_bytes": "little-endian-u32",
+    "response_message_length_bytes": "little-endian-u32",
+    "success_requires_clean_fin_from_both_peers": true
+  },
+  "vectors": [
+    {
+      "name": "descending-inclusive-one",
+      "expected_hash_hex": "4242424242424242424242424242424242424242424242424242424242424242",
+      "request_wire_hex": "802500000042424242424242424242424242424242424242424242424242424242424242420101000000",
+      "response_payload_hex": "0102030405",
+      "response_wire_hex": "050000000102030405"
+    },
+    {
+      "name": "empty-response-is-unavailable",
+      "response_wire_hex": "00000000",
+      "expected_outcome": "unavailable"
+    },
+    {
+      "name": "declared-response-over-limit",
+      "response_wire_hex": "02000000",
+      "max_response_bytes": 1,
+      "expected_outcome": "framing-error:message-too-large"
+    },
+    {
+      "name": "trailing-byte-is-invalid",
+      "response_wire_hex": "010000000900",
+      "expected_outcome": "framing-error:trailing-response"
+    }
+  ]
+}

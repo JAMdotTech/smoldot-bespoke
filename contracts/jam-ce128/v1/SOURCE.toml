@@ -1,0 +1,23 @@
+# This copy pins Explorer's language-neutral CE128 framing contract for offline builds.
+[source]
+repository = "https://github.com/JAMdotTech/explorer"
+revision = "a83a0b6e38731ed7bfeccd741d736955cb2ba06d"
+directory = "contracts/jam-ce128/v1"
+git_tree = "afd82210c86bfdb5bfe61a718f3c20332d5db69c"
+
+[vectors]
+path = "ce128-v1.json"
+git_blob = "945d7fe4cd9e6212224e7ba3d7d545f7fea85cff"
+sha256 = "30714ec877f3872ff2419a414d4d1d82d377762c426ac8021db661a0c2c06a0c"
+
+[description]
+path = "README.md"
+git_blob = "6268ac850f9015d3d4a4d03fdd97a1304ce51d70"
+sha256 = "cf3ed5f6b1873083621411e8f5f5e67f2b715f9ae80df7d184a1d55c2437e1ec"
+
+# Copied from the root of the same Explorer commit.
+[license]
+path = "LICENSE"
+source_path = "LICENSE"
+git_blob = "f288702d2fa16d3cdf0035b15a9fcbc552cd88e7"
+sha256 = "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"

@@ -26,6 +26,22 @@ This repository contains the following components:
 
 [![dependency status](https://deps.rs/repo/github/paritytech/smoldot/status.svg)](https://deps.rs/repo/github/paritytech/smoldot)
 
+## Build the JAM Python wheel
+
+This fork builds both the Python wheel and the [Observatory browser bundle](#build-the-jam-observatory-browser-client) from the Rust sources in `lib/`. The Collector bindings include the native JAM transport, PyO3 module and `jam_explorer_jam_client` Python package. Each platform builds its own wheel.
+
+Run these commands from the root of a standalone clone with an active CPython 3.12 virtual environment and a native Rust linker.
+
+```sh
+rustup toolchain install 1.93.0 --profile minimal
+python -m pip install maturin==1.16.0
+cd bindings/python
+cargo test --locked --workspace --manifest-path native/Cargo.toml
+python -m maturin build --release --locked --interpreter python --out ../../target/wheels
+```
+
+The wheel is written to `target/wheels/` at the repository root. See the [Python API and installation instructions](bindings/python/README.md) and [wheel CI](.github/workflows/python-wheel.yml) for installed-wheel checks.
+
 ## Build the JAM Observatory browser client
 
 With Node.js 24 installed, run these commands from the root of this fork.

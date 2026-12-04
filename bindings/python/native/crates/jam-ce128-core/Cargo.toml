@@ -1,0 +1,25 @@
+[package]
+name = "jam-ce128-core"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Bounded raw CE128 exchange primitives for JAM Explorer"
+publish = false
+
+[dependencies]
+futures-util = "0.3.34"
+quinn = { version = "0.11.9", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rcgen = { version = "0.13.2", default-features = false, features = ["ring"] }
+rustls = { version = "0.23.25", default-features = false, features = ["ring", "std"] }
+smoldot = { path = "../../../../../lib", default-features = false, features = ["std"] }
+thiserror = "2.0.12"
+tokio = { version = "1.44.2", default-features = false, features = ["net", "rt-multi-thread", "sync", "time"] }
+tokio-util = { version = "0.7.13", default-features = false, features = ["rt"] }
+x509-parser = "0.17.0"
+
+[dev-dependencies]
+serde_json = "1.0.140"
+
+[lints]
+workspace = true

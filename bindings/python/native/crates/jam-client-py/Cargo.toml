@@ -1,0 +1,20 @@
+[package]
+name = "jam-client-py"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+jam-ce128-core = { path = "../jam-ce128-core" }
+pyo3 = { version = "0.24.2", features = ["abi3-py312"] }
+tokio = { version = "1.44.2", default-features = false, features = ["rt-multi-thread"] }
+tokio-util = { version = "0.7.13", default-features = false, features = ["rt"] }
+
+[lints]
+workspace = true

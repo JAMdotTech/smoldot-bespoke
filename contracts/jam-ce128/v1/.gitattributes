@@ -1,0 +1,4 @@
+# Keep the canonical fixture, documentation, and source license byte-identical across checkouts.
+ce128-v1.json text eol=lf
+README.md text eol=lf
+LICENSE text eol=lf

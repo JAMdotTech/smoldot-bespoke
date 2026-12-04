@@ -1,0 +1,26 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "jam-explorer-jam-client"
+version = "0.1.0"
+description = "Native JAMNP-S client for UP0 receipts, raw CE128 blocks and verified CE129 state ranges"
+readme = "README.md"
+license = "GPL-3.0-or-later WITH Classpath-exception-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.12,<3.15"
+classifiers = [
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: Implementation :: CPython",
+]
+
+[tool.maturin]
+manifest-path = "native/crates/jam-client-py/Cargo.toml"
+module-name = "jam_explorer_jam_client._native"
+python-source = "python"
+features = ["pyo3/extension-module"]
+locked = true
