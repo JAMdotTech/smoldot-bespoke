@@ -4,9 +4,20 @@
 
 use super::codec::{DecodeError, Decoder};
 
+/// The wire and signature rules selected by the trusted chain specification.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+pub enum ProtocolVersion {
+    #[default]
+    #[serde(rename = "0.8.0")]
+    V080,
+    #[serde(rename = "0.8.1")]
+    V081,
+}
+
 /// Chain-level constants from the chain specification. Never global.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Params {
+    pub protocol_version: ProtocolVersion,
     /// E: slots per epoch (`epoch_period` in PolkaJam).
     pub epoch_len: u32,
     /// Upper bound on validator-set sizes: three times `core_count` (GP 0.8.0).
@@ -53,7 +64,7 @@ impl Params {
     /// Decodes PolkaJam's encoded `ProtocolParameters`.
     ///
     /// Fields are fixed-width little-endian integers (not compact integers) in
-    /// PolkaJam's declaration order. GP 0.8.0 has 29 fields (122 bytes); other
+    /// PolkaJam's declaration order. GP 0.8.0 and 0.8.1 have 29 fields (122 bytes); other
     /// lengths are rejected. Validator counts are bounded by three times the core
     /// count. This parses the representation, not all protocol consistency
     /// constraints.
@@ -98,6 +109,7 @@ impl Params {
             .checked_mul(3)
             .ok_or(DecodeError::InvalidParameters)?;
         Ok(Self {
+            protocol_version: ProtocolVersion::default(),
             epoch_len,
             max_validators,
             slot_seconds,
@@ -157,6 +169,7 @@ mod tests {
         let bytes = distinct_fields(&WIDTHS);
         assert_eq!(bytes.len(), 122);
         let expected = Params {
+            protocol_version: ProtocolVersion::V080,
             deposit_per_item: 1,
             deposit_per_byte: 2,
             deposit_per_account: 3,

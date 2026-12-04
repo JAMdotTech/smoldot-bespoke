@@ -23,14 +23,20 @@ use connection::slot_loop;
 use core::{num::NonZeroUsize, time::Duration};
 use discovery::{Discovery, Peer, Pool, Source};
 use futures_lite::{StreamExt as _, future};
-use reads::StateReads;
+use reads::{
+    PeerAttestationSource, PeerAttestedStateRead, PeerAttestedStateReadResult, StateRead,
+    StateReadError, StateReadResult, StateReads, Trust,
+};
 use smoldot::jam::{
     chain_spec::{self, JamChainSpec},
+    codec,
     finality::{self, AuthoritySet},
+    net,
     params::Params,
     state::{LightState, StateError},
     tree::{self, HeaderTree},
-    types::{GenesisLightState, Hash, Header},
+    trie::{self, StateRequest},
+    types::{BlockRequest, Direction, Final, GenesisLightState, Hash, Header},
     verify::verified_genesis,
 };
 
@@ -45,6 +51,10 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 /// Upper bound on a state read response, enough for the warp join's `C(4)` to
 /// `C(11)` range at full parameters.
 const STATE_READ_BYTES: u32 = 800_000;
+/// Do not render an availability fallback that is more than this many slots
+/// behind the newest live peer header. Solonovo's observed CE 129 window is
+/// about this size; a wider gap is presented as unavailable rather than stale.
+const PEER_STATE_FALLBACK_MAX_LAG: u32 = 128;
 /// An idle slot re-checks the pool at least this often.
 const POOL_POLL: Duration = Duration::from_millis(500);
 /// A slot on a discovered peer checks this often whether a bootnode is due.
@@ -90,6 +100,8 @@ pub enum ConfigError {
 }
 
 pub(crate) struct Config {
+    announcement_only: bool,
+    capture_up0: bool,
     params: Params,
     tree: HeaderTree,
     /// The chain spec's `bootnodes_p256`.
@@ -132,14 +144,17 @@ impl Config {
         }
         // Liveness sources only, like bootnodes: whatever they serve is verified
         // the same way. Records whose key is not a curve point are skipped.
-        let genesis: Vec<Peer> = spec
-            .genesis_validators()
-            .filter_map(|endpoint| Peer::discovered(&endpoint))
-            .map(|peer| Peer {
-                source: Source::Genesis,
-                ..peer
-            })
-            .collect();
+        let genesis: Vec<Peer> = if spec.pin_bootnode() {
+            Vec::new()
+        } else {
+            spec.genesis_validators()
+                .filter_map(|endpoint| Peer::discovered(&endpoint))
+                .map(|peer| Peer {
+                    source: Source::Genesis,
+                    ..peer
+                })
+                .collect()
+        };
         if peers.is_empty() && genesis.is_empty() {
             return Err(ConfigError::NoDialablePeer);
         }
@@ -147,6 +162,8 @@ impl Config {
         let tree = HeaderTree::new(params.clone(), root, limits)
             .map_err(|_| ConfigError::AnchorExceedsTreeBudget)?;
         Ok(Self {
+            announcement_only: spec.announcement_only(),
+            capture_up0: spec.capture_up0(),
             params,
             tree,
             peers,
@@ -203,11 +220,34 @@ fn memory_limits(params: &Params) -> Result<(usize, tree::Config), ConfigError> 
 }
 
 struct State {
+    announcement_only: bool,
+    capture_up0: bool,
     reads: StateReads,
     tree: HeaderTree,
+    /// Highest-slot header reported by a connected peer. This prototype anchor
+    /// is deliberately independent of header-tree verification.
+    peer_state_anchor: Option<PeerStateAnchor>,
+    /// A full header fetched by CE 128 at a peer's advertised state-availability
+    /// hint. It is deliberately distinct from the newest live announcement:
+    /// the peer may retain this older state while refusing the live tip.
+    peer_served_state_anchor: Option<PeerStateAnchor>,
+    /// Newest target block named by a peer header. It is used only by the
+    /// caveated peer-attested snapshot method, never by verification or sync.
+    peer_attested_target: Option<PeerStateTarget>,
+    /// A peer's advertised retained state target. It is a bounded fallback for
+    /// the caveated method, not a finality claim despite the protocol field's
+    /// historical `Final` name.
+    peer_availability_target: Option<PeerStateTarget>,
+    /// One explicitly user-triggered CE128 probe. It is deliberately separate
+    /// from sync and state-availability requests so its outcome can be shown
+    /// to the browser without changing the header tree.
+    diagnostic_ce128: Option<PendingCe128Diagnostic>,
+    manual_finality: Option<PendingFinalityDiagnostic>,
     params: Params,
     subscribers: Vec<async_channel::Sender<Notification>>,
     stopped: bool,
+    /// The verified tree has reached its retention budget. Peer observations can continue.
+    header_imports_paused: bool,
     header_bytes: usize,
     authorities: AuthoritySet,
     max_blocks: usize,
@@ -224,6 +264,149 @@ struct State {
     discovery: Discovery,
 }
 
+/// A peer-reported header's claim about its parent's posterior state. The
+/// claim lets the prototype ask CE 129 for a useful live state before header
+/// verification/finality catches up; only the CE 129 response is proven.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PeerStateAnchor {
+    parent: Hash,
+    prior_state_root: Hash,
+    header: Hash,
+    slot: u32,
+}
+
+/// A block hash the connected peer says it can use as a CE129 state target.
+/// It has no authenticated state root and is intentionally kept separate from
+/// [`PeerStateAnchor`], whose root is used by the proof-verified read path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PeerStateTarget {
+    block: Hash,
+    slot: u32,
+    source: PeerAttestationSource,
+}
+
+/// Errors surfaced by one browser-requested network diagnostic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DiagnosticError {
+    InvalidBlockDirection,
+    BlockTransport(net::RequestError),
+    StateTransport(net::RequestError),
+    FinalityDiagnosticBusy,
+    FinalityDiagnosticTransport(net::RequestError),
+    /// The selected static key is not part of this prototype.
+    UnsupportedStateKey,
+    /// The requested service range or byte limit is invalid.
+    InvalidStateRange,
+    /// Another CE128 diagnostic is already waiting for a response.
+    Busy,
+    /// The shared CE129 state-read slot is occupied by another read.
+    StateReadBusy,
+    /// The connected peer did not complete the requested message.
+    Unavailable,
+    /// The peer response did not match the bounded diagnostic request.
+    Malformed,
+}
+
+struct PendingFinalityDiagnostic {
+    request: net::FinalityRequest,
+    owner: Option<usize>,
+    send_back: futures_channel::oneshot::Sender<Result<FinalityDiagnostic, DiagnosticError>>,
+}
+
+pub(crate) struct FinalityDiagnostic {
+    pub request: net::FinalityRequest,
+    pub peer: Option<String>,
+    pub elapsed_ms: u64,
+    pub request_wire: Vec<u8>,
+    pub response_wire: Vec<u8>,
+    /// Structurally decoded, peer-reported proof(s); no consensus verification.
+    pub proofs: Result<Vec<finality::Justification>, String>,
+}
+
+/// A completed CE128 diagnostic. The header is peer-provided and is not
+/// imported or treated as a verification/finality result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Ce128Diagnostic {
+    pub target: Hash,
+    pub parent: Hash,
+    pub returned_slot: u32,
+    pub encoded_header: Vec<u8>,
+    /// Wire bytes in the order documented by `smoldot::jam::codec::split_extrinsic`.
+    pub encoded_extrinsics: [Vec<u8>; 5],
+    pub response_bytes: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Ce128Request {
+    pub block: BlockRequest,
+    pub capture: bool,
+}
+
+impl Ce128Request {
+    pub(crate) fn new(hash: Hash, direction: Option<u8>, max_blocks: Option<u32>) -> Result<Self, DiagnosticError> {
+        let capture = direction.is_some() || max_blocks.is_some();
+        let direction = match direction.unwrap_or(1) {
+            0 => Direction::AscendingExclusive,
+            1 => Direction::DescendingInclusive,
+            _ => return Err(DiagnosticError::InvalidBlockDirection),
+        };
+        Ok(Self {
+            block: BlockRequest { hash, direction, max_blocks: max_blocks.unwrap_or(1) },
+            capture,
+        })
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum Ce128Response {
+    Legacy(Ce128Diagnostic),
+    Exchange {
+        request: BlockRequest,
+        peer: Option<String>,
+        elapsed_ms: u64,
+        request_wire: Vec<u8>,
+        response_wire: Vec<u8>,
+        blocks: Result<Vec<Ce128Diagnostic>, String>,
+    },
+}
+
+/// One peer's bounded CE129 reply, captured before any proof verification.
+#[derive(Debug)]
+pub(crate) struct Ce129RangeDiagnostic {
+    pub request: StateRequest,
+    pub peer: Option<String>,
+    pub elapsed_ms: u64,
+    pub response: Result<trie::StateResponse, String>,
+    pub request_wire: Vec<u8>,
+    pub response_wire: Vec<u8>,
+}
+
+/// A completed exact-key CE129 diagnostic. The target is supplied by the
+/// browser, and the diagnostic route intentionally does not check a trie
+/// proof or infer state provenance for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Ce129Diagnostic {
+    pub key: u8,
+    pub block: Hash,
+    pub value: Vec<u8>,
+    /// Exact JAM CE application-substream frames; not WebTransport, QUIC, or
+    /// TLS packets, and never proof-verified by this diagnostic route.
+    pub request_wire: Vec<u8>,
+    pub response_wire: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub(crate) struct ServicesStateRange {
+    pub block: Hash,
+    pub entries: Vec<(trie::StateKey, Vec<u8>)>,
+}
+
+struct PendingCe128Diagnostic {
+    request: Ce128Request,
+    owner: Option<usize>,
+    send_back: futures_channel::oneshot::Sender<Result<Ce128Response, DiagnosticError>>,
+}
+
 #[derive(Debug)]
 enum InsertFailure {
     ResourceLimit,
@@ -231,6 +414,144 @@ enum InsertFailure {
 }
 
 impl State {
+    fn retain_peer_state_target(
+        &mut self,
+        block: Hash,
+        slot: u32,
+        source: PeerAttestationSource,
+    ) {
+        let target = PeerStateTarget { block, slot, source };
+        let destination = match source {
+            PeerAttestationSource::AnnouncedHead => &mut self.peer_attested_target,
+            PeerAttestationSource::AdvertisedAvailability => &mut self.peer_availability_target,
+            // Direct diagnostic inputs are deliberately never retained as a
+            // peer-announced target for automatic snapshot work.
+            PeerAttestationSource::UserSupplied => return,
+        };
+        if destination.is_none_or(|current| target.slot > current.slot) {
+            *destination = Some(target);
+        }
+    }
+
+    fn retain_peer_advertised_target(&mut self, final_: &Final) {
+        self.retain_peer_state_target(
+            final_.hash,
+            final_.slot,
+            PeerAttestationSource::AdvertisedAvailability,
+        );
+    }
+
+    /// Retains the newest peer-reported header claim. Ties keep the existing
+    /// anchor so another fork at the same slot cannot churn an in-flight read.
+    fn retain_peer_state_anchor(&mut self, header: &Header) {
+        self.retain_peer_state_anchor_with_hash(header, header.hash(&self.params));
+    }
+
+    fn retain_peer_state_anchor_with_hash(&mut self, header: &Header, hash: Hash) {
+        let candidate = PeerStateAnchor {
+            parent: header.parent,
+            prior_state_root: header.prior_state_root,
+            header: hash,
+            slot: header.slot,
+        };
+        if self
+            .peer_state_anchor
+            .is_none_or(|current| candidate.slot > current.slot)
+        {
+            self.peer_state_anchor = Some(candidate);
+        }
+        self.retain_peer_state_target(
+            // `prior_state_root` and a CE129 response both describe the
+            // posterior state of this header's parent, not the just-announced
+            // child. Querying the child is normally one block too new for a
+            // node's retained state.
+            header.parent,
+            header.slot,
+            PeerAttestationSource::AnnouncedHead,
+        );
+    }
+
+    /// Retains a CE 128 header selected by a connected peer as a state
+    /// availability hint. This is peer-reported provenance, not finality or
+    /// header-tree verification.
+    fn retain_peer_served_state_anchor(&mut self, header: &Header) {
+        let hash = header.hash(&self.params);
+        self.peer_served_state_anchor = Some(PeerStateAnchor {
+            parent: header.parent,
+            prior_state_root: header.prior_state_root,
+            header: hash,
+            slot: header.slot,
+        });
+        self.retain_peer_state_target(
+            hash,
+            header.slot,
+            PeerAttestationSource::AdvertisedAvailability,
+        );
+    }
+
+    fn start_ce128_diagnostic(
+        &mut self,
+        request: Ce128Request,
+    ) -> Result<
+        futures_channel::oneshot::Receiver<Result<Ce128Response, DiagnosticError>>,
+        DiagnosticError,
+    > {
+        if self.announcement_only && !request.capture {
+            return Err(DiagnosticError::Unavailable);
+        }
+        if self.diagnostic_ce128.is_some() {
+            return Err(DiagnosticError::Busy);
+        }
+        let (send_back, rx) = futures_channel::oneshot::channel();
+        self.diagnostic_ce128 = Some(PendingCe128Diagnostic {
+            request,
+            owner: None,
+            send_back,
+        });
+        Ok(rx)
+    }
+
+    /// Reserves the user-requested CE128 probe for one connected peer. A
+    /// failed attempt completes the diagnostic rather than changing sync.
+    pub(super) fn reserve_ce128_diagnostic(&mut self, peer: usize) -> Option<Ce128Request> {
+        let pending = self.diagnostic_ce128.as_mut()?;
+        if pending.owner.is_some() {
+            return None;
+        }
+        pending.owner = Some(peer);
+        Some(pending.request.clone())
+    }
+
+    pub(super) fn release_ce128_diagnostic(&mut self, peer: usize) {
+        if self
+            .diagnostic_ce128
+            .as_ref()
+            .is_some_and(|pending| pending.owner == Some(peer))
+        {
+            self.diagnostic_ce128.as_mut().unwrap().owner = None;
+        }
+    }
+
+    pub(super) fn complete_ce128_diagnostic(
+        &mut self,
+        peer: usize,
+        result: Result<Ce128Response, DiagnosticError>,
+    ) {
+        let complete = self
+            .diagnostic_ce128
+            .as_ref()
+            .is_some_and(|pending| pending.owner == Some(peer));
+        if complete {
+            if let Some(pending) = self.diagnostic_ce128.take() {
+                let _ = pending.send_back.send(result);
+            }
+        }
+    }
+
+    pub(super) fn cancel_ce128_diagnostic(&mut self, peer: usize) {
+        self.complete_ce128_diagnostic(peer, Err(DiagnosticError::Unavailable));
+    }
+
     /// Header bytes in the snapshot are canonical JAM encodings.
     fn subscribe(&mut self, buffer_size: usize, runtime_interest: bool) -> SubscribeAll {
         self.subscribers.retain(|s| !s.is_closed());
@@ -260,6 +581,9 @@ impl State {
     fn insert(&mut self, header: Header, now: u64) -> Result<(), InsertFailure> {
         if self.stopped || header.encode(&self.params).len() > self.header_bytes {
             return Err(InsertFailure::ResourceLimit);
+        }
+        if self.header_imports_paused {
+            return Err(InsertFailure::Tree(tree::InsertError::Full));
         }
         let hash = header.hash(&self.params);
         let extends_root = header.parent == self.tree.finalized().hash();
@@ -296,8 +620,12 @@ impl State {
                 Ok(())
             }
             Err(tree::InsertError::Full) => {
-                self.stopped = true;
-                self.subscribers.clear();
+                if self.params.protocol_version == smoldot::jam::params::ProtocolVersion::V081 {
+                    self.header_imports_paused = true;
+                } else {
+                    self.stopped = true;
+                    self.subscribers.clear();
+                }
                 Err(InsertFailure::Tree(tree::InsertError::Full))
             }
             Err(error) => Err(InsertFailure::Tree(error)),
@@ -310,7 +638,8 @@ impl State {
 /// driver dials its own peers, so there is no network service to query, and
 /// JAM has no runtime and no Substrate peer or warp sync state.
 pub(crate) struct JamSyncService {
-    to_background: async_channel::Sender<SubscribeRequest>,
+    to_background: async_channel::Sender<ForegroundRequest>,
+    announcement_only: bool,
 }
 
 /// See [`JamSyncService::subscribe_all`].
@@ -320,15 +649,123 @@ struct SubscribeRequest {
     runtime_interest: bool,
 }
 
+/// A narrow browser-facing snapshot. The two values are proven against the
+/// exact same peer-reported posterior state root with CE 129. The response
+/// proof is verified, while `trust` makes the anchor provenance explicit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StateSnapshot {
+    /// Parent block whose posterior state is represented.
+    pub block: Hash,
+    /// Peer-reported posterior state root for `block`; CE 129 proves entries
+    /// against this root but does not authenticate the reporting header.
+    pub state_root: Hash,
+    /// Peer-reported child whose prior-state root supplied `state_root`.
+    pub proof_header: Hash,
+    /// Provenance of the header anchor used for this prototype snapshot.
+    pub trust: Trust,
+    /// C(11), a little-endian `u32` timeslot.
+    pub timeslot: u32,
+    /// C(6), four 32-byte entropy hashes in Gray Paper order.
+    pub entropy: [[u8; 32]; 4],
+}
+
+impl StateSnapshot {
+    /// Stable JSON-facing label for the provenance of this snapshot's anchor.
+    pub(crate) const fn anchor_trust(&self) -> &'static str {
+        match self.trust {
+            Trust::Finalized => "finalized",
+            Trust::Authenticated => "authenticated",
+            Trust::PeerReported => "peer-reported",
+        }
+    }
+}
+
+/// A small state snapshot decoded from a peer's CE129 response without trie
+/// proof verification. It is deliberately distinct from [`StateSnapshot`] so
+/// callers must make its caveated provenance explicit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PeerAttestedStateSnapshot {
+    /// The CE129 block target named by a connected peer.
+    pub block: Hash,
+    /// Slot on the peer message that supplied the target. For a target derived
+    /// from a header this is the announcing header's slot, which need not be
+    /// the parent target block's slot.
+    pub slot: u32,
+    /// Whether the target came from a fresh announcement or availability hint.
+    pub source: PeerAttestationSource,
+    /// C(11), decoded structurally from an exact singleton CE129 response.
+    pub timeslot: u32,
+    /// C(6), decoded structurally from an exact singleton CE129 response.
+    pub entropy: [[u8; 32]; 4],
+}
+
+impl PeerAttestedStateSnapshot {
+    pub(crate) const fn proof_status(&self) -> &'static str {
+        "peer-attested-unproven"
+    }
+}
+
+/// Snapshot failures are deliberately coarse: the browser retries while the
+/// light client is catching up or another internal state read owns the slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StateSnapshotError {
+    /// No CE 128/announcement header has supplied a prototype anchor yet.
+    NoPeerAnchor,
+    /// No peer has supplied even a CE129 target block. This is separate from
+    /// the root-bearing anchor needed by the proof-verified path.
+    NoPeerTarget,
+    /// A peer header anchor exists, but CE 129 could not complete its proof.
+    StateReadUnavailable,
+    Malformed,
+}
+
+enum ForegroundRequest {
+    Subscribe(SubscribeRequest),
+    StateSnapshot {
+        send_back: futures_channel::oneshot::Sender<Result<StateSnapshot, StateSnapshotError>>,
+    },
+    PeerAttestedStateSnapshot {
+        send_back: futures_channel::oneshot::Sender<
+            Result<PeerAttestedStateSnapshot, StateSnapshotError>,
+        >,
+    },
+    DiagnosticCe128 {
+        request: Ce128Request,
+        send_back: futures_channel::oneshot::Sender<Result<Ce128Response, DiagnosticError>>,
+    },
+    DiagnosticCe129 {
+        block: Hash,
+        state_key: u8,
+        send_back: futures_channel::oneshot::Sender<Result<Ce129Diagnostic, DiagnosticError>>,
+    },
+    ServicesCe129 {
+        request: StateRequest,
+        send_back: futures_channel::oneshot::Sender<Result<ServicesStateRange, DiagnosticError>>,
+    },
+    DiagnosticCe129Range {
+        request: StateRequest,
+        send_back: futures_channel::oneshot::Sender<Result<Ce129RangeDiagnostic, DiagnosticError>>,
+    },
+    FinalityDiagnostic {
+        request: net::FinalityRequest,
+        send_back: futures_channel::oneshot::Sender<Result<FinalityDiagnostic, DiagnosticError>>,
+    },
+}
+
 impl JamSyncService {
     /// Spawns the driver of the chain `config` describes.
     pub(crate) fn new<P: PlatformRef>(platform: P, log_name: String, config: Config) -> Self {
         let (to_background, from_foreground) = async_channel::bounded(16);
+        let announcement_only = config.announcement_only;
         platform.spawn_task(
             alloc::format!("jam-sync-{log_name}").into(),
             run(platform.clone(), log_name, config, from_foreground),
         );
-        Self { to_background }
+        Self { to_background, announcement_only }
+    }
+
+    pub(crate) fn announcement_only(&self) -> bool {
+        self.announcement_only
     }
 
     /// Like [`SyncService::subscribe_all`](super::SyncService::subscribe_all). A
@@ -341,22 +778,411 @@ impl JamSyncService {
     ) -> SubscribeAll {
         let (send_back, rx) = futures_channel::oneshot::channel();
         self.to_background
-            .send(SubscribeRequest {
+            .send(ForegroundRequest::Subscribe(SubscribeRequest {
                 send_back,
                 buffer_size,
                 runtime_interest,
-            })
+            }))
             .await
             .unwrap();
         rx.await.unwrap()
     }
+
+    /// Obtains C(6) and C(11) from the same peer-reported state anchor.
+    /// Each exact-key read is a CE 129 range and its response proof is checked
+    /// before this method returns. It can be temporarily unavailable before a
+    /// peer reports a header, or while another bounded state read is in flight.
+    pub(crate) async fn state_snapshot(&self) -> Result<StateSnapshot, StateSnapshotError> {
+        let (send_back, rx) = futures_channel::oneshot::channel();
+        self.to_background
+            .send(ForegroundRequest::StateSnapshot { send_back })
+            .await
+            .map_err(|_| StateSnapshotError::StateReadUnavailable)?;
+        rx.await
+            .unwrap_or(Err(StateSnapshotError::StateReadUnavailable))
+    }
+
+    /// Decodes the two explorer entries from peer CE129 responses without
+    /// checking a trie proof. This is intentionally an explicit, separate
+    /// method; it must never be substituted for [`Self::state_snapshot`].
+    pub(crate) async fn peer_attested_state_snapshot(
+        &self,
+    ) -> Result<PeerAttestedStateSnapshot, StateSnapshotError> {
+        let (send_back, rx) = futures_channel::oneshot::channel();
+        self.to_background
+            .send(ForegroundRequest::PeerAttestedStateSnapshot { send_back })
+            .await
+            .map_err(|_| StateSnapshotError::StateReadUnavailable)?;
+        rx.await
+            .unwrap_or(Err(StateSnapshotError::StateReadUnavailable))
+    }
+
+    /// Runs exactly one CE128 request for a browser-supplied block hash. The
+    /// response is diagnostic evidence only and never updates the header tree.
+    pub(crate) async fn diagnostic_ce128(
+        &self,
+        request: Ce128Request,
+    ) -> Result<Ce128Response, DiagnosticError> {
+        let (send_back, rx) = futures_channel::oneshot::channel();
+        self.to_background
+            .send(ForegroundRequest::DiagnosticCe128 { request, send_back })
+            .await
+            .map_err(|_| DiagnosticError::Unavailable)?;
+        rx.await.unwrap_or(Err(DiagnosticError::Unavailable))
+    }
+
+    /// Runs one exact singleton CE129 request for a browser-supplied block and
+    /// one fixed Appendix-C key, C(1) through C(16). The result is a raw peer
+    /// response, not proof-verified.
+    pub(crate) async fn diagnostic_ce129(
+        &self,
+        block: Hash,
+        state_key: u8,
+    ) -> Result<Ce129Diagnostic, DiagnosticError> {
+        let (send_back, rx) = futures_channel::oneshot::channel();
+        self.to_background
+            .send(ForegroundRequest::DiagnosticCe129 {
+                block,
+                state_key,
+                send_back,
+            })
+            .await
+            .map_err(|_| DiagnosticError::Unavailable)?;
+        rx.await.unwrap_or(Err(DiagnosticError::Unavailable))
+    }
+
+    pub(crate) async fn diagnostic_finality(
+        &self,
+        request: net::FinalityRequest,
+    ) -> Result<FinalityDiagnostic, DiagnosticError> {
+        let (send_back, rx) = futures_channel::oneshot::channel();
+        self.to_background
+            .send(ForegroundRequest::FinalityDiagnostic { request, send_back })
+            .await
+            .map_err(|_| DiagnosticError::Unavailable)?;
+        rx.await.unwrap_or(Err(DiagnosticError::Unavailable))
+    }
+
+    pub(crate) async fn diagnostic_ce129_range(
+        &self,
+        request: StateRequest,
+    ) -> Result<Ce129RangeDiagnostic, DiagnosticError> {
+        let (send_back, rx) = futures_channel::oneshot::channel();
+        self.to_background
+            .send(ForegroundRequest::DiagnosticCe129Range { request, send_back })
+            .await
+            .map_err(|_| DiagnosticError::Unavailable)?;
+        rx.await.unwrap_or(Err(DiagnosticError::Unavailable))
+    }
+
+    /// Requests a bounded peer-attested range from one block for the services view.
+    pub(crate) async fn services_ce129(
+        &self,
+        request: StateRequest,
+    ) -> Result<ServicesStateRange, DiagnosticError> {
+        let (send_back, rx) = futures_channel::oneshot::channel();
+        self.to_background
+            .send(ForegroundRequest::ServicesCe129 { request, send_back })
+            .await
+            .map_err(|_| DiagnosticError::Unavailable)?;
+        rx.await.unwrap_or(Err(DiagnosticError::Unavailable))
+    }
+}
+
+/// Starts one user-targeted CE128 probe and waits without holding the shared
+/// state lock. The connection driver completes the receiver when the matching
+/// response or failure arrives.
+async fn read_ce128_diagnostic(
+    state: &Arc<async_lock::Mutex<State>>,
+    request: Ce128Request,
+) -> Result<Ce128Response, DiagnosticError> {
+    let rx = state.lock().await.start_ce128_diagnostic(request)?;
+    rx.await.unwrap_or(Err(DiagnosticError::Unavailable))
+}
+
+/// Starts one exact-key CE 129 read and waits for the peer driver's verified
+/// result without holding the shared state lock.
+async fn static_state_read(
+    state: &Arc<async_lock::Mutex<State>>,
+    read: StateRead,
+) -> Result<StateReadResult, StateSnapshotError> {
+    let rx = {
+        let mut state = state.lock().await;
+        state
+            .reads
+            .start(read)
+            .map_err(|_| StateSnapshotError::StateReadUnavailable)?
+    };
+    rx.await
+        .map_err(|_| StateSnapshotError::StateReadUnavailable)?
+        .map_err(|error| match error {
+            StateReadError::Unavailable => StateSnapshotError::StateReadUnavailable,
+            StateReadError::Malformed => StateSnapshotError::Malformed,
+        })
+}
+
+fn singleton_read(anchor: &StateRead, index: u8) -> StateRead {
+    let key = trie::state_key(index);
+    StateRead {
+        request: StateRequest {
+            block: anchor.at,
+            start: key,
+            end: key,
+            max_size: STATE_READ_BYTES,
+        },
+        ..anchor.clone()
+    }
+}
+
+fn required_entry(
+    result: StateReadResult,
+    key: trie::StateKey,
+) -> Result<Vec<u8>, StateSnapshotError> {
+    // An exact-key range must prove through its endpoint. A missing entry is a
+    // valid proof of absence, but neither selected Appendix-C entry is optional.
+    if result.range.complete_to != key {
+        return Err(StateSnapshotError::Malformed);
+    }
+    result
+        .range
+        .entries
+        .into_iter()
+        .find_map(|(entry, value)| (entry == key).then_some(value))
+        .ok_or(StateSnapshotError::Malformed)
+}
+
+/// Gets a small static-state snapshot without widening the range between C(6)
+/// and C(11): C(8) can be large, and a CE 129 range is contiguous. Both
+/// singleton requests reuse the captured `(block, root, proof_header)` anchor.
+async fn read_state_snapshot(
+    state: &Arc<async_lock::Mutex<State>>,
+) -> Result<StateSnapshot, StateSnapshotError> {
+    let anchors = {
+        let state = state.lock().await;
+        let key = trie::state_key(6);
+        state.peer_reported_reads(key, key, STATE_READ_BYTES)
+    };
+    if anchors.is_empty() {
+        return Err(StateSnapshotError::NoPeerAnchor);
+    }
+
+    for anchor in anchors {
+        let proof_header = anchor.root_header.ok_or(StateSnapshotError::Malformed)?;
+        let entropy_key = trie::state_key(6);
+        let snapshot = async {
+            let entropy = required_entry(
+                static_state_read(state, singleton_read(&anchor, 6)).await?,
+                entropy_key,
+            )?;
+            let timeslot_key = trie::state_key(11);
+            let timeslot = required_entry(
+                static_state_read(state, singleton_read(&anchor, 11)).await?,
+                timeslot_key,
+            )?;
+
+            Ok(StateSnapshot {
+                block: anchor.at,
+                state_root: anchor.root,
+                proof_header,
+                trust: anchor.trust,
+                entropy: codec::decode_entropy(&entropy).map_err(|_| StateSnapshotError::Malformed)?,
+                timeslot: codec::decode_slot(&timeslot).map_err(|_| StateSnapshotError::Malformed)?,
+            })
+        }
+        .await;
+        match snapshot {
+            Err(StateSnapshotError::StateReadUnavailable) => continue,
+            result => return result,
+        }
+    }
+
+    Err(StateSnapshotError::StateReadUnavailable)
+}
+
+/// Starts one exact singleton CE129 read and returns its peer-attested value.
+/// The network layer has already bounded and structurally decoded the response;
+/// this intentionally does not authenticate its trie proof.
+async fn peer_attested_static_state_read(
+    state: &Arc<async_lock::Mutex<State>>,
+    read: PeerAttestedStateRead,
+) -> Result<PeerAttestedStateReadResult, StateSnapshotError> {
+    let rx = {
+        let mut state = state.lock().await;
+        state
+            .reads
+            .start_peer_attested(read)
+            .map_err(|_| StateSnapshotError::StateReadUnavailable)?
+    };
+    rx.await
+        .map_err(|_| StateSnapshotError::StateReadUnavailable)?
+        .map_err(|error| match error {
+            StateReadError::Unavailable => StateSnapshotError::StateReadUnavailable,
+            StateReadError::Malformed => StateSnapshotError::Malformed,
+        })
+}
+
+/// Starts one diagnostic CE129 read while preserving whether the single
+/// shared state-read slot was unavailable locally or the peer failed it.
+async fn diagnostic_peer_attested_static_state_read(
+    state: &Arc<async_lock::Mutex<State>>,
+    read: PeerAttestedStateRead,
+) -> Result<PeerAttestedStateReadResult, DiagnosticError> {
+    let rx = {
+        let mut state = state.lock().await;
+        state
+            .reads
+            .start_peer_attested(read)
+            .map_err(|error| match error {
+                net::Error::Limit => DiagnosticError::StateReadBusy,
+                _ => DiagnosticError::Unavailable,
+            })?
+    };
+    rx.await
+        .map_err(|_| DiagnosticError::Unavailable)?
+        .map_err(|error| match error {
+            StateReadError::Unavailable => DiagnosticError::Unavailable,
+            StateReadError::Malformed => DiagnosticError::Malformed,
+        })
+}
+
+fn peer_attested_singleton_read(
+    target: &PeerAttestedStateRead,
+    index: u8,
+) -> PeerAttestedStateRead {
+    let key = trie::state_key(index);
+    PeerAttestedStateRead {
+        request: StateRequest {
+            block: target.block,
+            start: key,
+            end: key,
+            max_size: STATE_READ_BYTES,
+        },
+        ..target.clone()
+    }
+}
+
+/// Obtains the two prototype entries directly from one peer's CE129 responses.
+/// Exact keys and binary shape are checked before decoding, but no trie proof,
+/// state root, header authentication, or finality claim is made.
+async fn read_peer_attested_state_snapshot(
+    state: &Arc<async_lock::Mutex<State>>,
+) -> Result<PeerAttestedStateSnapshot, StateSnapshotError> {
+    let targets = {
+        let state = state.lock().await;
+        let key = trie::state_key(6);
+        state.peer_attested_reads(key, key, STATE_READ_BYTES)
+    };
+    if targets.is_empty() {
+        return Err(StateSnapshotError::NoPeerTarget);
+    }
+
+    for target in targets {
+        let snapshot = async {
+            let entropy = peer_attested_static_state_read(
+                state,
+                peer_attested_singleton_read(&target, 6),
+            )
+            .await?;
+            let timeslot = peer_attested_static_state_read(
+                state,
+                peer_attested_singleton_read(&target, 11),
+            )
+            .await?;
+            if entropy.block != target.block
+                || entropy.slot != target.slot
+                || entropy.source != target.source
+                || timeslot.block != target.block
+                || timeslot.slot != target.slot
+                || timeslot.source != target.source
+            {
+                return Err(StateSnapshotError::Malformed);
+            }
+            Ok(PeerAttestedStateSnapshot {
+                block: entropy.block,
+                slot: entropy.slot,
+                source: entropy.source,
+                entropy: codec::decode_entropy(&entropy.value)
+                    .map_err(|_| StateSnapshotError::Malformed)?,
+                timeslot: codec::decode_slot(&timeslot.value)
+                    .map_err(|_| StateSnapshotError::Malformed)?,
+            })
+        }
+        .await;
+        match snapshot {
+            Err(StateSnapshotError::StateReadUnavailable | StateSnapshotError::Malformed) => {
+                continue;
+            }
+            result => return result,
+        }
+    }
+
+    Err(StateSnapshotError::StateReadUnavailable)
+}
+
+/// Sends one selected static key directly to a browser-supplied block hash.
+/// This shares `StateReads` with the automatic snapshot so contention is
+/// surfaced distinctly instead of running concurrent state reads.
+async fn read_ce129_diagnostic(
+    state: &Arc<async_lock::Mutex<State>>,
+    block: Hash,
+    key_index: u8,
+) -> Result<Ce129Diagnostic, DiagnosticError> {
+    if !(1..=16).contains(&key_index) {
+        return Err(DiagnosticError::UnsupportedStateKey);
+    }
+    let key = trie::state_key(key_index);
+    // `slot` is intentionally not exposed for a user-supplied target: no peer
+    // announcement authenticated or even asserted a slot for this input.
+    let read = PeerAttestedStateRead {
+        block,
+        slot: 0,
+        source: PeerAttestationSource::UserSupplied,
+        request: StateRequest {
+            block,
+            start: key,
+            end: key,
+            max_size: STATE_READ_BYTES,
+        },
+    };
+    match diagnostic_peer_attested_static_state_read(state, read).await {
+        Ok(result)
+            if result.block == block && result.source == PeerAttestationSource::UserSupplied =>
+        {
+            Ok(Ce129Diagnostic {
+                key: key_index,
+                block: result.block,
+                value: result.value,
+                request_wire: result.request_wire,
+                response_wire: result.response_wire,
+            })
+        }
+        Ok(_) => Err(DiagnosticError::Malformed),
+        Err(error) => Err(error),
+    }
+}
+
+async fn read_services_ce129(
+    state: &Arc<async_lock::Mutex<State>>,
+    request: StateRequest,
+) -> Result<ServicesStateRange, DiagnosticError> {
+    let rx = state.lock().await.reads.start_services(request).map_err(|error| match error {
+        net::Error::InvalidRequest => DiagnosticError::InvalidStateRange,
+        net::Error::Limit => DiagnosticError::StateReadBusy,
+        _ => DiagnosticError::Unavailable,
+    })?;
+    rx.await
+        .map_err(|_| DiagnosticError::Unavailable)?
+        .map_err(|error| match error {
+            StateReadError::Unavailable => DiagnosticError::Unavailable,
+            StateReadError::Malformed => DiagnosticError::Malformed,
+        })
 }
 
 async fn run<P: PlatformRef>(
     platform: P,
     log_name: String,
     config: Config,
-    rx: async_channel::Receiver<SubscribeRequest>,
+    rx: async_channel::Receiver<ForegroundRequest>,
 ) {
     // Slots keep their index for life; only their candidate changes.
     let slots = MAX_PEERS;
@@ -390,11 +1216,24 @@ async fn run<P: PlatformRef>(
         );
     }
     let state = Arc::new(async_lock::Mutex::new(State {
-        reads: StateReads::new(slots),
+        announcement_only: config.announcement_only,
+        capture_up0: config.capture_up0,
+        reads: {
+            let mut reads = StateReads::new(slots);
+            reads.manual_ranges_only = config.announcement_only;
+            reads
+        },
         tree: config.tree,
+        peer_state_anchor: None,
+        peer_served_state_anchor: None,
+        peer_attested_target: None,
+        peer_availability_target: None,
+        diagnostic_ce128: None,
+        manual_finality: None,
         params: config.params.clone(),
         subscribers: Vec::new(),
         stopped: false,
+        header_imports_paused: false,
         header_bytes: config.header_bytes,
         authorities: config.authorities,
         max_blocks: config.max_blocks,
@@ -409,11 +1248,74 @@ async fn run<P: PlatformRef>(
     }));
     let foreground = async {
         while let Ok(request) = rx.recv().await {
-            let snapshot = state
-                .lock()
-                .await
-                .subscribe(request.buffer_size, request.runtime_interest);
-            let _ = request.send_back.send(snapshot);
+            match request {
+                ForegroundRequest::Subscribe(request) => {
+                    let snapshot = state
+                        .lock()
+                        .await
+                        .subscribe(request.buffer_size, request.runtime_interest);
+                    let _ = request.send_back.send(snapshot);
+                }
+                ForegroundRequest::StateSnapshot { send_back } => {
+                    // A CE 129 response can take a network round trip. Run it
+                    // independently so subscription requests and their live
+                    // header notifications keep flowing through this loop.
+                    let state = state.clone();
+                    platform.spawn_task("jam-static-snapshot".into(), async move {
+                        let _ = send_back.send(read_state_snapshot(&state).await);
+                    });
+                }
+                ForegroundRequest::PeerAttestedStateSnapshot { send_back } => {
+                    // This separate route intentionally has no proof gate. It
+                    // remains serialized through `StateReads` and is marked as
+                    // peer-attested all the way to the JSON-RPC response.
+                    let state = state.clone();
+                    platform.spawn_task("jam-peer-attested-snapshot".into(), async move {
+                        let _ = send_back.send(read_peer_attested_state_snapshot(&state).await);
+                    });
+                }
+                ForegroundRequest::DiagnosticCe128 { request, send_back } => {
+                    let state = state.clone();
+                    platform.spawn_task("jam-diagnostic-ce128".into(), async move {
+                        let _ = send_back.send(read_ce128_diagnostic(&state, request).await);
+                    });
+                }
+                ForegroundRequest::DiagnosticCe129 {
+                    block,
+                    state_key,
+                    send_back,
+                } => {
+                    let state = state.clone();
+                    platform.spawn_task("jam-diagnostic-ce129".into(), async move {
+                        let _ = send_back.send(read_ce129_diagnostic(&state, block, state_key).await);
+                    });
+                }
+                ForegroundRequest::FinalityDiagnostic { request, send_back } => {
+                    let mut state = state.lock().await;
+                    if !state.announcement_only {
+                        let _ = send_back.send(Err(DiagnosticError::Unavailable));
+                    } else if state.manual_finality.is_some() {
+                        let _ = send_back.send(Err(DiagnosticError::FinalityDiagnosticBusy));
+                    } else {
+                        state.manual_finality = Some(PendingFinalityDiagnostic {
+                            request, owner: None, send_back,
+                        });
+                    }
+                }
+                ForegroundRequest::DiagnosticCe129Range { request, send_back } => {
+                    if request.start > request.end {
+                        let _ = send_back.send(Err(DiagnosticError::InvalidStateRange));
+                    } else {
+                        state.lock().await.reads.start_diagnostic_range(request, send_back);
+                    }
+                }
+                ForegroundRequest::ServicesCe129 { request, send_back } => {
+                    let state = state.clone();
+                    platform.spawn_task("jam-services-ce129".into(), async move {
+                        let _ = send_back.send(read_services_ce129(&state, request).await);
+                    });
+                }
+            }
         }
     };
     // Peer drivers must yield to the platform executor, not to a FuturesUnordered

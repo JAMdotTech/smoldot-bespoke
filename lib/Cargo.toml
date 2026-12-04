@@ -38,8 +38,9 @@ ark-ec = { version = "0.6.0", default-features = false }
 ark-ed-on-bls12-381-bandersnatch = { version = "0.6.0", default-features = false }
 ark-ff = { version = "0.6.0", default-features = false }
 ark-serialize = { version = "0.6.0", default-features = false }
-# Keep the JAM ciphersuite aligned with PolkaJam; no ring proofs, std, or assembly.
+# Keep the two JAM ciphersuites aligned with PolkaJam; no ring proofs, std, or assembly.
 ark-vrf = { version = "=0.2.2", default-features = false, features = ["bandersnatch"] }
+ark-vrf-thin = { package = "ark-vrf", version = "=0.6.2", default-features = false, features = ["bandersnatch"] }
 arrayvec = { version = "0.7.6", default-features = false }
 base32 = { version = "0.5.1", default-features = false }
 base64 = { version = "0.22.0", default-features = false, features = ["alloc"] }

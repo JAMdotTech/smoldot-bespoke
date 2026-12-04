@@ -19,9 +19,14 @@ use core::{pin::Pin, time::Duration};
 use futures_lite::{StreamExt as _, future};
 use smoldot::jam::{
     net,
-    params::Params,
+    params::{Params, ProtocolVersion},
     types::{BlockRequest, Final, Handshake, Hash, Header},
 };
+
+// The explorer prototype deliberately uses peer-reported headers for its
+// state anchor. Do not occupy its second request slot with unimplemented
+// finality probing before the CE129 snapshot can run.
+const FINALITY_PROBES_ENABLED: bool = false;
 
 /// One connection slot. It keeps `slot` as its `peer_index` for life and asks
 /// the pool for a candidate whenever it has none: on a failed connect or an
@@ -176,13 +181,10 @@ pub(super) async fn connect_once<P: PlatformRef>(
     let address = MultiStreamAddress::WebTransport {
         ip: peer.ip,
         port: peer.port,
-        cert_hashes: Cow::Owned(
-            jam_webtransport_cert::certificate_hashes(
-                &peer.identity,
-                platform.now_from_unix_epoch().as_secs(),
-            )
-            .to_vec(),
-        ),
+        cert_hashes: Cow::Owned(jam_webtransport_cert::compatible_certificate_hashes(
+            &peer.identity,
+            platform.now_from_unix_epoch().as_secs(),
+        )),
     };
     if !platform.supports_connection_type((&address).into()) {
         return None;
@@ -221,7 +223,7 @@ pub(super) async fn connect_once<P: PlatformRef>(
             platform,
             log_name,
             params,
-            peer_index,
+            (peer_index, Some(alloc::format!("{}", peer.address()))),
             state,
             connected.connection,
             (fetch_size, root_probe),
@@ -251,6 +253,8 @@ pub(super) async fn connect_once<P: PlatformRef>(
     outcome.lasted = platform.now() - started;
     let mut s = state.lock().await;
     s.reads.release(peer_index, false);
+    s.cancel_ce128_diagnostic(peer_index);
+    s.complete_manual_finality(peer_index, Err(super::DiagnosticError::Unavailable));
     if s.proof_owner.is_some_and(|(owner, _)| owner == peer_index) {
         s.proof_owner = None;
     }
@@ -289,8 +293,8 @@ pub(super) struct FetchSize {
 impl Default for FetchSize {
     fn default() -> Self {
         Self {
-            count: 1,
-            ceiling: 64,
+            count: 4,
+            ceiling: 4,
         }
     }
 }
@@ -362,10 +366,12 @@ impl<I: Clone + core::ops::Sub<Output = Duration>, T> InFlight<I, T> {
 /// One connection's state, shared by the steps of [`drive_connection`] in
 /// this module and its siblings.
 pub(super) struct Conn<'a, P: PlatformRef> {
+    capture_up0: bool,
     pub(super) platform: &'a P,
     pub(super) log_name: &'a str,
     pub(super) params: &'a Params,
     pub(super) peer_index: usize,
+    pub(super) peer_address: Option<alloc::string::String>,
     pub(super) state: &'a Arc<async_lock::Mutex<State>>,
     transport: P::MultiStream,
     pub(super) fetch_size: &'a mut FetchSize,
@@ -384,6 +390,10 @@ pub(super) struct Conn<'a, P: PlatformRef> {
     // remaining cursors and repair buffers belong to this connection only.
     pub(super) fallback: bool,
     pub(super) waiting_for_finality: Option<u32>,
+    /// Single-block requests that exceeded the cap on this connection, one per direction.
+    pub(super) oversized_ascending: Option<Hash>,
+    pub(super) oversized_descending: Option<Hash>,
+    full_tree_retry: Option<P::Instant>,
     pub(super) repair: Vec<Header>,
     pub(super) imports: VecDeque<Header>,
     pub(super) repair_ready: bool,
@@ -391,7 +401,11 @@ pub(super) struct Conn<'a, P: PlatformRef> {
     pub(super) requested: Option<InFlight<P::Instant, BlockRequest>>,
     pub(super) proof_requested: Option<InFlight<P::Instant, Hash>>,
     pub(super) state_requested: Option<InFlight<P::Instant, ()>>,
+    pub(super) finality_diagnostic: Option<InFlight<P::Instant, net::FinalityRequest>>,
     pub(super) advertised: Option<Final>,
+    /// The advertised peer state hint already queried by CE 128 on this
+    /// connection. A later advertised hash becomes eligible for one retry.
+    pub(super) state_anchor_attempt: Option<Hash>,
     pub(super) advertisement_revision: u64,
     pub(super) warped: bool,
     pub(super) warp: Option<Warp>,
@@ -408,20 +422,21 @@ pub(super) async fn drive_connection<P: PlatformRef>(
     platform: &P,
     log_name: &str,
     params: &Params,
-    peer_index: usize,
+    (peer_index, peer_address): (usize, Option<alloc::string::String>),
     state: &Arc<async_lock::Mutex<State>>,
     transport: P::MultiStream,
     (fetch_size, root_probe): (&mut FetchSize, &mut Option<Hash>),
 ) -> End {
-    let handshake = {
+    let (handshake, capture_up0) = {
         let s = state.lock().await;
-        Handshake {
+        let handshake = Handshake {
             final_: Final {
                 hash: s.tree.finalized().hash(),
                 slot: s.tree.finalized().slot(),
             },
             leaves: s.tree.leaves().into_iter().take(8).collect(),
-        }
+        };
+        (handshake, s.capture_up0)
     };
     if root_probe.is_some_and(|hash| hash != handshake.final_.hash) {
         *root_probe = None;
@@ -442,10 +457,12 @@ pub(super) async fn drive_connection<P: PlatformRef>(
     };
     let started = platform.now();
     let mut conn = Conn {
+        capture_up0,
         platform,
         log_name,
         params,
         peer_index,
+        peer_address,
         state,
         transport,
         fetch_size,
@@ -461,6 +478,9 @@ pub(super) async fn drive_connection<P: PlatformRef>(
         cursor: None,
         fallback: false,
         waiting_for_finality: None,
+        oversized_ascending: None,
+        oversized_descending: None,
+        full_tree_retry: None,
         repair: Vec::new(),
         imports: VecDeque::new(),
         repair_ready: false,
@@ -468,7 +488,9 @@ pub(super) async fn drive_connection<P: PlatformRef>(
         requested: None,
         proof_requested: None,
         state_requested: None,
+        finality_diagnostic: None,
         advertised: None,
+        state_anchor_attempt: None,
         advertisement_revision: 0,
         warped: false,
         warp: None,
@@ -494,7 +516,7 @@ impl<P: PlatformRef> Conn<'_, P> {
         // In particular, never retain the shared tree lock across this yield: RPC
         // consumers and the other peer must be able to run between notifications.
         future::yield_now().await;
-        {
+        let announcement_only = {
             let s = self.state.lock().await;
             if s.stopped {
                 return Err(End::Stopped);
@@ -502,7 +524,8 @@ impl<P: PlatformRef> Conn<'_, P> {
             if s.warp_revision != self.warp_revision {
                 return Err(End::WarpRevision);
             }
-        }
+            s.announcement_only
+        };
         self.local_progress = false;
         let now = self.platform.now();
         self.check_deadlines(&now).await?;
@@ -520,16 +543,58 @@ impl<P: PlatformRef> Conn<'_, P> {
         if self.resets_without_code >= RESETS_WITHOUT_CODE {
             return Err(End::ResetsWithoutCode);
         }
+        // The explicit browser diagnostic takes priority over automatic state
+        // availability work, but uses the same bounded CE128 request slot.
+        if self.handshaken && self.requested.is_none() && self.finality_diagnostic.is_none() {
+            self.request_diagnostic_ce128().await?;
+        }
+        // A passive session can serve a manual exchange but never schedules
+        // automatic CE128, state, finality, discovery, or catch-up here.
+        if announcement_only {
+            if self.handshaken && self.state_requested.is_none()
+                && self.finality_diagnostic.is_none() && self.requested.is_none()
+            {
+                self.request_manual_finality().await?;
+            }
+            if self.handshaken && self.state_requested.is_none() && self.finality_diagnostic.is_none() {
+                self.request_state().await?;
+            }
+            return self.wait(true).await;
+        }
+        if self.handshaken && self.requested.is_none() {
+            // Start this optional CE128 lookup before the warp path uses its
+            // request slot. Its target is a peer-reported availability hint,
+            // not an assertion that finality is implemented or trusted here.
+            if self.requested.is_none() {
+                self.request_peer_state_anchor().await?;
+            }
+        }
         if self.handshaken && !self.warped {
             self.warp_turn(&now).await?;
         }
         let normal_sync = self.warped && self.state.lock().await.warp_owner.is_none();
         let pause_imports = {
-            let s = self.state.lock().await;
-            if normal_sync && s.tree.len() >= s.max_blocks && s.proof_owner.is_none() {
-                return Err(End::TreeFull);
+            let mut s = self.state.lock().await;
+            let full = s.tree.len() >= s.max_blocks;
+            if normal_sync && full && s.proof_owner.is_none()
+                && self.params.protocol_version != ProtocolVersion::V081
+            {
+                if !s.discovery.pool.holds_only_bootnode(self.peer_index) {
+                    return Err(End::TreeFull);
+                }
+                // Finality data may become available later. Retry at most once per minute.
+                let retry = self.full_tree_retry.get_or_insert_with(|| now.clone());
+                if now.clone() - retry.clone() >= Duration::from_secs(60) {
+                    for (_, attempts) in &mut s.proof_attempts {
+                        *attempts &= !(1u8 << self.peer_index);
+                    }
+                    *retry = now.clone();
+                }
+            } else if !full {
+                self.full_tree_retry = None;
             }
-            !normal_sync || (s.proof_owner.is_some() && s.tree.len() + 1 >= s.max_blocks)
+            !normal_sync || s.header_imports_paused || full
+                || (s.proof_owner.is_some() && s.tree.len() + 1 >= s.max_blocks)
         };
         if !pause_imports && !self.imports.is_empty() {
             self.import_next(&now).await?;
@@ -539,7 +604,8 @@ impl<P: PlatformRef> Conn<'_, P> {
         if normal_sync {
             self.discovery_step().await;
         }
-        if self.handshaken
+        if FINALITY_PROBES_ENABLED
+            && self.handshaken
             && normal_sync
             && self.proof_requested.is_none()
             && self.state_requested.is_none()
@@ -552,6 +618,10 @@ impl<P: PlatformRef> Conn<'_, P> {
             && self.state_requested.is_none()
             && self.proof_requested.is_none()
             && self.warp_requested.is_none()
+            && !self
+                .requested
+                .as_ref()
+                .is_some_and(|request| request.tag.purpose == "peer-state-anchor")
         {
             self.request_state().await?;
         }
@@ -568,6 +638,11 @@ impl<P: PlatformRef> Conn<'_, P> {
 
     /// Ends the connection once one of its deadlines has passed.
     async fn check_deadlines(&mut self, now: &P::Instant) -> Result<(), End> {
+        if let Some(id) = InFlight::timed_out(&self.finality_diagnostic, now) {
+            let _ = self.connection.cancel_request(id, net::RequestError::Timeout);
+            self.manual_finality_failed(id, net::RequestError::Timeout).await?;
+            return Err(End::StreamTimeout);
+        }
         if !self.handshaken && now.clone() - self.started.clone() >= TIMEOUT {
             return Err(End::HandshakeTimeout);
         }
@@ -656,6 +731,10 @@ impl<P: PlatformRef> Conn<'_, P> {
                         InFlight::holding(&self.proof_requested, request).map(|r| r.tag),
                     ),
                     (
+                        "finality-diagnostic",
+                        InFlight::holding(&self.finality_diagnostic, request).map(|r| r.tag),
+                    ),
+                    (
                         "warp",
                         InFlight::holding(&self.warp_requested, request).map(|r| r.tag),
                     ),
@@ -676,6 +755,7 @@ impl<P: PlatformRef> Conn<'_, P> {
                     self.resets_without_code += 1;
                 }
                 if InFlight::holds(&self.state_requested, request)
+                    || InFlight::holds(&self.finality_diagnostic, request)
                     || InFlight::holds(&self.requested, request)
                     || InFlight::holds(&self.warp_requested, request)
                 {
@@ -718,6 +798,22 @@ impl<P: PlatformRef> Conn<'_, P> {
             } else {
                 FRAME_BYTES + 4
             };
+            if rw.incoming_buffer.len() > incoming_limit
+                && (InFlight::holds(&self.requested, request)
+                    || InFlight::holds(&self.finality_diagnostic, request)
+                    || InFlight::holding(&self.state_requested, request)
+                        .is_some_and(|flight| flight.tag.purpose == super::reads::RANGE_DIAGNOSTIC))
+            {
+                drop(rw);
+                let event = self
+                    .connection
+                    .substream_reset(stream.id, net::RequestError::ResponseTooLarge)
+                    .ok_or(End::UnexpectedResponse)?;
+                events.push(event);
+                self.streams.remove(index);
+                self.local_progress = true;
+                continue;
+            }
             if rw.incoming_buffer.len() > incoming_limit || rw.write_bytes_queued > 65536 {
                 return Err(End::Limit);
             }
@@ -727,12 +823,25 @@ impl<P: PlatformRef> Conn<'_, P> {
                 .unwrap_or(0)
                 .min(output.len())
                 .min(65536usize.saturating_sub(rw.write_bytes_queued));
-            let progress = self.connection.read_write(
-                stream.id,
-                &rw.incoming_buffer,
-                rw.expected_incoming_bytes.is_none(),
-                &mut output[..queueable],
-            );
+            let peer_fin = rw.expected_incoming_bytes.is_none();
+            let progress = if self.capture_up0 && request.is_none() {
+                let address = self.peer_address.as_deref().unwrap_or("-");
+                self.connection.read_write_capturing_up0(
+                    stream.id, &rw.incoming_buffer, peer_fin, &mut output[..queueable], |frame| {
+                        log!(
+                            self.platform, Debug, self.log_name, "jam-up0-capture",
+                            slot = self.peer_index,
+                            direction = if frame.send { "send" } else { "receive" },
+                            message = if frame.handshake { "handshake" } else { "announcement" },
+                            address = address,
+                            includes_kind = frame.includes_kind,
+                            wire = super::log::Hex(frame.wire)
+                        );
+                    },
+                )
+            } else {
+                self.connection.read_write(stream.id, &rw.incoming_buffer, peer_fin, &mut output[..queueable])
+            };
             self.local_progress |= progress.read != 0
                 || progress.written != 0
                 || progress.finish_write
@@ -756,7 +865,10 @@ impl<P: PlatformRef> Conn<'_, P> {
                 &progress.event,
                 Some(
                     net::Event::BlockResponse { .. }
+                        | net::Event::DiagnosticBlockResponse { .. }
                         | net::Event::StateResponse { .. }
+                        | net::Event::DiagnosticStateResponse { .. }
+                        | net::Event::DiagnosticFinalityResponse { .. }
                         | net::Event::JustificationResponse { .. }
                         | net::Event::WarpResponse { .. }
                 )
@@ -786,10 +898,26 @@ impl<P: PlatformRef> Conn<'_, P> {
     /// Handles one event of the connection.
     async fn handle(&mut self, event: net::Event) -> Result<(), End> {
         match event {
+            net::Event::DiagnosticFinalityResponse { request_id, payload, request_wire, response_wire } => {
+                self.manual_finality_response(request_id, payload, request_wire, response_wire).await
+            }
+            net::Event::RequestFailed { request_id, reason }
+                if InFlight::holds(&self.finality_diagnostic, Some(request_id)) =>
+            {
+                self.manual_finality_failed(request_id, reason).await
+            }
+            net::Event::DiagnosticStateResponse { request_id, response, request_wire, response_wire } => {
+                self.diagnostic_state_response(request_id, response, request_wire, response_wire).await
+            }
             net::Event::StateResponse {
                 request_id,
                 response,
-            } => self.state_response(request_id, response).await,
+                request_wire,
+                response_wire,
+            } => {
+                self.state_response(request_id, response, request_wire, response_wire)
+                    .await
+            }
             net::Event::RequestFailed { request_id, reason }
                 if InFlight::holds(&self.state_requested, Some(request_id)) =>
             {
@@ -802,6 +930,9 @@ impl<P: PlatformRef> Conn<'_, P> {
             net::Event::Announcement(a) => self.announcement(a).await,
             net::Event::BlockResponse { request_id, blocks } => {
                 self.block_response(request_id, blocks).await
+            }
+            net::Event::DiagnosticBlockResponse { request_id, blocks, request_wire, response_wire } => {
+                self.diagnostic_block_response(request_id, blocks, request_wire, response_wire).await
             }
             net::Event::WarpResponse {
                 request_id,
@@ -833,7 +964,7 @@ impl<P: PlatformRef> Conn<'_, P> {
                 self.block_failed(request_id, reason).await
             }
             net::Event::ProtocolError(net::ProtocolError::MessageTooLarge) => {
-                self.message_too_large()
+                Err(End::MessageTooLarge)
             }
             net::Event::ProtocolError(error) => {
                 event!(
@@ -856,6 +987,7 @@ impl<P: PlatformRef> Conn<'_, P> {
             streams,
             local_progress,
             repair_ready,
+            repair,
             imports,
             requested,
             announcements,
@@ -870,7 +1002,10 @@ impl<P: PlatformRef> Conn<'_, P> {
                 // for that work. Poll substreams above, then cooperatively drive again.
                 if *local_progress
                     || ((*repair_ready || !imports.is_empty()) && !pause_imports)
-                    || (!pause_imports && requested.is_none() && !announcements.is_empty())
+                    || (!pause_imports
+                        && requested.is_none()
+                        && repair.is_empty()
+                        && !announcements.is_empty())
                 {
                     return None;
                 }

@@ -8,9 +8,12 @@ pub(super) struct Ce129 {
     pub(super) id: RequestId,
     pub(super) writer: framing::Writer,
     pub(super) fin_sent: bool,
+    pub(super) diagnostic: bool,
     reader: framing::Reader,
-    nodes: Option<Vec<u8>>,
-    entries: Option<Vec<u8>>,
+    request_wire: Vec<u8>,
+    nodes_frame: Option<Vec<u8>>,
+    entries_frame: Option<Vec<u8>>,
+    trailing: bool,
 }
 
 impl Ce129 {
@@ -18,14 +21,20 @@ impl Ce129 {
         id: RequestId,
         request: &StateRequest,
         max: usize,
+        diagnostic: bool,
     ) -> Result<Self, ProtocolError> {
+        let writer = framing::Writer::new(Some(129), &request.encode(), max)?;
+        let request_wire = writer.snapshot()?;
         Ok(Self {
             id,
-            writer: framing::Writer::new(Some(129), &request.encode(), max)?,
+            writer,
             fin_sent: false,
+            diagnostic,
             reader: framing::Reader::default(),
-            nodes: None,
-            entries: None,
+            request_wire,
+            nodes_frame: None,
+            entries_frame: None,
+            trailing: false,
         })
     }
 
@@ -39,48 +48,96 @@ impl Ce129 {
             return Ok(None);
         }
         let max = max.min(1024 * 1024);
-        if self.nodes.is_none() {
-            self.nodes = self.reader.read(input, max.min(496 * 64))?;
-            if self.nodes.is_none() {
-                return if fin {
-                    Err(ProtocolError::UnexpectedFin)
-                } else {
-                    Ok(None)
-                };
+        if self.nodes_frame.is_none() {
+            self.nodes_frame = self.reader.read_framed(input, max.min(496 * 64))?;
+            if self.nodes_frame.is_none() {
+                return self.incomplete_response(fin);
             }
         }
-        if self.entries.is_none() {
-            self.entries = self.reader.read(input, max)?;
-            if self.entries.is_none() {
-                return if fin {
-                    Err(ProtocolError::UnexpectedFin)
-                } else {
-                    Ok(None)
-                };
+        if self.entries_frame.is_none() {
+            self.entries_frame = self.reader.read_framed(input, max)?;
+            if self.entries_frame.is_none() {
+                return self.incomplete_response(fin);
             }
         }
         if !input.is_empty() {
-            return Err(ProtocolError::TrailingResponse);
+            if !self.diagnostic {
+                return Err(ProtocolError::TrailingResponse);
+            }
+            framing::append_trailing(self.entries_frame.as_mut().unwrap(), input, max)?;
+            self.trailing = true;
         }
         if !fin {
             return Ok(None);
         }
-        let nodes = self.nodes.take().ok_or(ProtocolError::UnexpectedFin)?;
-        let entries = self.entries.take().ok_or(ProtocolError::UnexpectedFin)?;
-        let response = StateResponse::decode(
-            &nodes,
-            &entries,
-            &ResponseLimits {
-                max_nodes: 496,
-                max_entries: max / 32,
-                max_value_bytes: max,
-                max_total_bytes: max.saturating_add(496 * 64),
-            },
-        )
-        .map_err(ProtocolError::Decode)?;
+
+        let nodes_frame = self.nodes_frame.take().unwrap();
+        let entries_frame = self.entries_frame.take().unwrap();
+        let response = if self.trailing {
+            Err(ProtocolError::TrailingResponse)
+        } else {
+            StateResponse::decode(
+                &nodes_frame[4..],
+                &entries_frame[4..],
+                &ResponseLimits {
+                    max_nodes: 496,
+                    max_entries: max / 32,
+                    max_value_bytes: max,
+                    max_total_bytes: max.saturating_add(496 * 64),
+                },
+            )
+            .map_err(ProtocolError::Decode)
+        };
+        if self.diagnostic {
+            let response_wire = join_frames(nodes_frame, &entries_frame)?;
+            return Ok(Some(self.diagnostic_event(response, response_wire)));
+        }
+        let response = response?;
+        let response_wire = join_frames(nodes_frame, &entries_frame)?;
         Ok(Some(Event::StateResponse {
             request_id: self.id,
             response,
+            request_wire: core::mem::take(&mut self.request_wire),
+            response_wire,
         }))
     }
+
+    fn incomplete_response(&mut self, fin: bool) -> Result<Option<Event>, ProtocolError> {
+        if !fin {
+            return Ok(None);
+        }
+        if !self.diagnostic {
+            return Err(ProtocolError::UnexpectedFin);
+        }
+        let fragment = self.reader.take_framed()?;
+        let response_wire = match self.nodes_frame.take() {
+            Some(nodes) => join_frames(nodes, &fragment)?,
+            None => fragment,
+        };
+        Ok(Some(self.diagnostic_event(
+            Err(ProtocolError::UnexpectedFin),
+            response_wire,
+        )))
+    }
+
+    fn diagnostic_event(
+        &mut self,
+        response: Result<StateResponse, ProtocolError>,
+        response_wire: Vec<u8>,
+    ) -> Event {
+        Event::DiagnosticStateResponse {
+            request_id: self.id,
+            response,
+            request_wire: core::mem::take(&mut self.request_wire),
+            response_wire,
+        }
+    }
+}
+
+fn join_frames(mut first: Vec<u8>, second: &[u8]) -> Result<Vec<u8>, ProtocolError> {
+    first
+        .try_reserve_exact(second.len())
+        .map_err(|_| ProtocolError::AllocationFailed)?;
+    first.extend_from_slice(second);
+    Ok(first)
 }

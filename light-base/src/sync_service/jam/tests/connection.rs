@@ -192,7 +192,7 @@ fn external_frames_add_chain_follow_header_unpin_unfollow_and_reconnect() {
         // A known-parent announcement must not depend on CE128/body availability.
         assert_eq!(platform.0.lock().unwrap().requests.len(), 0);
         let config = Config::from_spec(&parsed).unwrap();
-        let expected = jam_webtransport_cert::certificate_hashes(
+        let expected = jam_webtransport_cert::compatible_certificate_hashes(
             &config.peers[0].identity,
             platform.now_from_unix_epoch().as_secs(),
         );
@@ -200,6 +200,242 @@ fn external_frames_add_chain_follow_header_unpin_unfollow_and_reconnect() {
         assert!(pins.iter().all(|pins| pins == &expected));
         assert!(rpc.client.lifecycle_state(rpc.chain).next().await.is_none());
         rpc.remove().await;
+    });
+}
+
+#[test]
+fn capture_up0_emits_only_opted_in_passive_wire_logs() {
+    smol::block_on(async {
+        for capture in [false, true] {
+            let (platform, raw, _, _) = fixture_setup();
+            let mut spec: Value = serde_json::from_str(&raw).unwrap();
+            spec["announcement_only"] = json!(true);
+            spec["capture_up0"] = json!(capture);
+            let service = sync_service(&platform, &parse(&spec.to_string()));
+            until(|| platform.0.lock().unwrap().io.log_fields.iter().any(|(name, _)| name == "jam-announcement")).await;
+            let control = platform.0.lock().unwrap();
+            let captures: Vec<_> = control.io.log_fields.iter()
+                .filter(|(name, _)| name == "jam-up0-capture").map(|(_, fields)| fields).collect();
+            if capture {
+                assert_eq!(captures.len(), 3);
+                for fields in &captures {
+                    assert_eq!(fields["address"], "127.0.0.1:4433");
+                    assert_eq!(fields["slot"], "0");
+                }
+                let outgoing = captures.iter().find(|fields| fields["direction"] == "send").unwrap();
+                assert_eq!(outgoing["includes_kind"], "true");
+                assert_eq!(outgoing["message"], "handshake");
+                let fixture = fixture("messages/up0.json");
+                for part in ["handshake", "announcement"] {
+                    let fields = captures.iter().find(|fields| fields["direction"] == "receive" && fields["message"] == part).unwrap();
+                    assert_eq!(fields["includes_kind"], "false");
+                    assert_eq!(fields["wire"], prefixed(bytes(&fixture[alloc::format!("{part}_frame_hex")])));
+                }
+            } else {
+                assert!(captures.is_empty());
+            }
+            assert!(control.requests.is_empty());
+            assert!(control.io.state_requests.is_empty());
+            drop(control);
+            drop(service);
+        }
+    });
+}
+
+#[test]
+fn announcement_only_drives_up0_without_starting_ce_or_verifying_headers() {
+    smol::block_on(async {
+        let (platform, raw, _, _) = fixture_setup();
+        let mut spec: Value = serde_json::from_str(&raw).unwrap();
+        spec["announcement_only"] = json!(true);
+        let spec = parse(&spec.to_string());
+        let config = Config::from_spec(&spec).unwrap();
+        let service = JamSyncService::new(platform.clone(), "up0-only".into(), config);
+
+        until(|| {
+            platform
+                .0
+                .lock()
+                .unwrap()
+                .io
+                .log_fields
+                .iter()
+                .any(|(event, fields)| {
+                    event == "jam-announcement"
+                        && fields
+                            .get("header")
+                            .is_some_and(|header| header.starts_with("0x"))
+                })
+        })
+        .await;
+        let snapshot = service.subscribe_all(16, false).await;
+        assert!(snapshot.non_finalized_blocks_ancestry_order.is_empty());
+        assert_eq!(
+            snapshot.finalized_block_scale_encoded_header,
+            spec.genesis_header().encode(spec.params())
+        );
+        let control = platform.0.lock().unwrap();
+        assert_eq!(control.attempts, 1);
+        assert!(control.requests.is_empty());
+        assert!(control.io.warp_requests.is_empty());
+        assert!(control.io.proof_requests.is_empty());
+        assert!(control.io.state_requests.is_empty());
+    });
+}
+
+#[test]
+fn announcement_only_accepts_explicit_ce128_and_denies_legacy_lookup() {
+    smol::block_on(async {
+        let (platform, raw, hash, encoded_header) = fixture_setup();
+        let response_wire = framed([encoded_header.as_slice(), &[0; 7]].concat());
+        platform
+            .0
+            .lock()
+            .unwrap()
+            .responses
+            .insert(hash, response_wire.clone());
+
+        let mut spec: Value = serde_json::from_str(&raw).unwrap();
+        spec["announcement_only"] = json!(true);
+        let spec = parse(&spec.to_string());
+        let service = sync_service(&platform, &spec);
+        let legacy = Ce128Request::new(hash, None, None).unwrap();
+        assert!(matches!(
+            service.diagnostic_ce128(legacy).await,
+            Err(DiagnosticError::Unavailable)
+        ));
+
+        let explicit = Ce128Request::new(hash, Some(1), Some(1)).unwrap();
+        let expected_request = explicit.block.clone();
+        let reply = within(
+            10,
+            "explicit passive CE128",
+            service.diagnostic_ce128(explicit),
+        )
+        .await
+        .unwrap();
+        let Ce128Response::Exchange {
+            request,
+            request_wire,
+            response_wire: received_wire,
+            blocks: Ok(blocks),
+            ..
+        } = reply
+        else {
+            panic!("expected successful CE128 transport exchange");
+        };
+        assert_eq!(request, expected_request);
+        assert_eq!(
+            request_wire,
+            [vec![128], framed(expected_request.encode())].concat()
+        );
+        assert_eq!(received_wire, response_wire);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].target, hash);
+        assert_eq!(blocks[0].encoded_header, encoded_header);
+        let control = platform.0.lock().unwrap();
+        assert_eq!(control.requests, [expected_request]);
+        assert!(control.io.warp_requests.is_empty());
+        assert!(control.io.state_requests.is_empty());
+    });
+}
+
+#[test]
+fn announcement_only_serves_explicit_ce129_range_once_and_retains_malformed_evidence() {
+    smol::block_on(async {
+        let (platform, raw, block, _) = fixture_setup();
+        let mut spec: Value = serde_json::from_str(&raw).unwrap();
+        spec["announcement_only"] = json!(true);
+        let spec = parse(&spec.to_string());
+        let service = sync_service(&platform, &spec);
+        let request = smoldot::jam::trie::StateRequest {
+            block, start: [1; 31], end: [2; 31], max_size: 0,
+        };
+        let entry = [&request.start[..], &[1, 0xab]].concat();
+        let valid = [framed(vec![0xaa; 64]), framed(entry)].concat();
+        let bad = [framed(vec![]), framed(vec![0xff])].concat();
+        platform.0.lock().unwrap().io.state_responses =
+            [Ok(valid.clone()), Ok(bad.clone())].into();
+        assert!(service.diagnostic_ce129(block, 1).await.is_err());
+        let services_request = smoldot::jam::trie::StateRequest { max_size: 4096, ..request.clone() };
+        assert!(service.services_ce129(services_request).await.is_err());
+        for (maximum, expected_wire) in [(0, valid), (u32::MAX, bad)] {
+            let request = smoldot::jam::trie::StateRequest { max_size: maximum, ..request.clone() };
+            let reply = within(10, "explicit passive CE129", service.diagnostic_ce129_range(request.clone()))
+                .await.unwrap();
+            assert_eq!(reply.request, request);
+            assert_eq!(reply.request_wire, [vec![129], framed(request.encode().to_vec())].concat());
+            assert_eq!(reply.response_wire, expected_wire);
+            if maximum == 0 {
+                let response = reply.response.unwrap();
+                assert_eq!(response.entries, [(request.start, vec![0xab])]);
+                assert_eq!(response.nodes, [[0xaa; 64]]);
+            } else {
+                assert!(reply.response.is_err());
+            }
+        }
+        let control = platform.0.lock().unwrap();
+        assert_eq!(control.io.state_requests.len(), 2);
+        assert!(control.requests.is_empty());
+        assert!(control.io.proof_requests.is_empty());
+        assert!(control.io.warp_requests.is_empty());
+    });
+}
+
+#[test]
+fn announcement_only_manual_grandpa_requests_capture_without_importing_or_finalizing() {
+    smol::block_on(async {
+        let (platform, raw, _, _) = fixture_setup();
+        let corpus = fixture("polkajam-grandpa.json");
+        let corpus_spec = parse(&corpus["spec"].to_string());
+        let params = corpus_spec.params();
+        let limits = smoldot::jam::finality::Limits {
+            max_bytes: FRAME_BYTES, max_ancestry_headers: 64, max_ancestry_steps: 4096,
+        };
+        let proof = bytes(&corpus["justifications"][0]);
+        let decoded = smoldot::jam::finality::Justification::decode(params, &proof, limits).unwrap();
+        let hash = decoded.target().hash;
+        let set = decoded.set_id();
+        let header = corpus["headers"].as_array().unwrap().iter().map(bytes)
+            .find(|header| smoldot::jam::codec::header_hash(header) == hash).unwrap();
+        let warp = framed([vec![1], header, proof.clone()].concat());
+        let proof = framed(proof);
+        let empty_warp = framed(vec![0]);
+        {
+            let mut control = platform.0.lock().unwrap();
+            control.io.proofs.insert(hash, proof.clone());
+            control.io.warps.insert(set, warp.clone());
+            control.io.warps.insert(u32::MAX, empty_warp.clone());
+        }
+        let mut raw: Value = serde_json::from_str(&raw).unwrap();
+        raw["announcement_only"] = json!(true);
+        let spec = parse(&raw.to_string());
+        let service = sync_service(&platform, &spec);
+        let request = net::FinalityRequest::Justification(hash);
+        let capture = within(10, "explicit CE130", service.diagnostic_finality(request)).await.unwrap();
+        assert_eq!(capture.request_wire, [vec![130], framed(hash.to_vec())].concat());
+        assert_eq!(capture.response_wire, proof);
+        assert_eq!(capture.proofs.unwrap()[0].target().hash, hash);
+        let request = net::FinalityRequest::Warp(set);
+        let capture = within(10, "explicit CE153 fragment", service.diagnostic_finality(request)).await.unwrap();
+        assert_eq!(capture.response_wire, warp);
+        assert_eq!(capture.proofs.unwrap()[0].set_id(), set);
+        let request = net::FinalityRequest::Warp(u32::MAX);
+        let capture = within(10, "explicit CE153", service.diagnostic_finality(request)).await.unwrap();
+        assert_eq!(capture.request_wire, [vec![153], framed(u32::MAX.to_le_bytes().to_vec())].concat());
+        assert_eq!(capture.response_wire, empty_warp);
+        assert!(capture.proofs.unwrap().is_empty());
+        let missing = net::FinalityRequest::Justification([0x33; 32]);
+        assert!(matches!(service.diagnostic_finality(missing).await,
+            Err(DiagnosticError::FinalityDiagnosticTransport(net::RequestError::NoData))));
+        let snapshot = service.subscribe_all(16, false).await;
+        assert_eq!(snapshot.finalized_block_scale_encoded_header, spec.genesis_header().encode(spec.params()));
+        assert!(snapshot.non_finalized_blocks_ancestry_order.is_empty());
+        let control = platform.0.lock().unwrap();
+        assert_eq!(control.io.proof_requests, [hash, [0x33; 32]]);
+        assert_eq!(control.io.warp_requests, [set, u32::MAX]);
+        assert!(control.requests.is_empty());
+        assert!(control.io.state_requests.is_empty());
     });
 }
 
@@ -307,7 +543,7 @@ fn external_untrusted_finality_catches_up_oldest_first_and_stops_slow_followers(
             .collect();
         assert_eq!(replayed, hashes);
         assert!(blocks.last().unwrap().is_new_best);
-        // Batches double: 1, 2, 4, 8, 16 and 32 blocks.
+        // Each history request starts after the previous four verified headers.
         let requested: Vec<_> = platform
             .0
             .lock()
@@ -317,9 +553,9 @@ fn external_untrusted_finality_catches_up_oldest_first_and_stops_slow_followers(
             .map(|r| r.hash)
             .collect();
         let genesis = parsed.genesis_header().hash(params);
-        let starts = [
-            genesis, hashes[0], hashes[2], hashes[6], hashes[14], hashes[30],
-        ];
+        let starts: Vec<_> = core::iter::once(genesis)
+            .chain(hashes[3..35].iter().step_by(4).copied())
+            .collect();
         assert_eq!(requested, starts);
     });
 }
@@ -355,6 +591,55 @@ fn external_verified_tree_memory_and_full_preserve_fixed_anchor() {
     assert!(snapshot.new_blocks.try_recv().is_err());
     assert_eq!(full.tree.finalized(), &anchor);
     assert!(full.subscribe(16, false).new_blocks.is_closed());
+}
+
+#[test]
+fn gp081_capacity_preserves_peer_diagnostics_and_verified_anchor() {
+    use smoldot::jam::types::Block;
+
+    let fixture: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../lib/src/jam/verify/fixtures/gp081-dev-genesis-child.json"
+    )))
+    .unwrap();
+    let mut spec = fixture["spec"].clone();
+    let cert = fixture_setup().1;
+    spec["bootnodes_p256"] =
+        serde_json::from_str::<Value>(&cert).unwrap()["bootnodes_p256"].clone();
+    let parsed = parse(&spec.to_string());
+    let mut config = Config::from_spec(&parsed).unwrap();
+    config.tree_config.max_epoch_records = NonZeroUsize::new(1).unwrap();
+    let anchor = config.tree.finalized().clone();
+    config.tree =
+        HeaderTree::new(config.params.clone(), anchor.clone(), config.tree_config).unwrap();
+    let mut runtime = state(config);
+    let watch = runtime.subscribe(16, false);
+    let ce128 = bytes(&fixture["ce128_payload"]);
+    let header = Block::decode_sequence(&runtime.params, &ce128, ce128.len(), 1)
+        .unwrap()
+        .pop()
+        .unwrap()
+        .header;
+    let observed = header.hash(&runtime.params);
+    assert!(matches!(
+        runtime.insert(header.clone(), 2_000_000_000),
+        Err(InsertFailure::Tree(tree::InsertError::Full))
+    ));
+    assert!(runtime.header_imports_paused);
+    assert!(!runtime.stopped);
+    assert!(!watch.new_blocks.is_closed());
+    assert_eq!(runtime.tree.best(), &anchor);
+
+    runtime.retain_peer_state_anchor(&header);
+    let key = trie::state_key(13);
+    let reads = runtime.peer_attested_reads(key, key, 64 * 1024);
+    assert_eq!(reads.len(), 1);
+    assert_eq!(reads[0].block, anchor.hash());
+    assert_eq!(reads[0].source, PeerAttestationSource::AnnouncedHead);
+    let request = super::super::Ce128Request::new(observed, None, None).unwrap();
+    let mut reply = runtime.start_ce128_diagnostic(request.clone()).unwrap();
+    assert_eq!(runtime.reserve_ce128_diagnostic(0), Some(request));
+    assert!(matches!(reply.try_recv(), Ok(None)));
 }
 
 #[test]
@@ -450,7 +735,7 @@ fn external_established_disconnect_reconnect_catches_up_without_finalizing() {
             let c = platform.0.lock().unwrap();
             assert_eq!(c.attempts, 2);
             let requested: Vec<_> = c.requests.iter().map(|r| r.hash).collect();
-            assert_eq!(requested, [first_hash, second.hash(params)]);
+            assert_eq!(requested, [first_hash]);
         }
         assert_eq!(
             service
@@ -821,7 +1106,7 @@ fn external_active_rpc_survives_large_catchup_with_one_and_two_event_driven_peer
                 assert!(
                     c.requests
                         .iter()
-                        .all(|request| (1..=64).contains(&request.max_blocks)
+                        .all(|request| (1..=4).contains(&request.max_blocks)
                             && request.direction == Direction::AscendingExclusive)
                 );
                 assert_eq!(c.io.live_connections, peers);
@@ -937,7 +1222,7 @@ fn external_checkpoint_public_follow_header_and_older_peer_finality() {
                 let mut index = anchor_index;
                 for request in &c.requests {
                     assert_eq!(request.hash, headers[index].hash(params));
-                    assert!((1..=64).contains(&request.max_blocks));
+                    assert!((1..=4).contains(&request.max_blocks));
                     assert_eq!(request.direction, Direction::AscendingExclusive);
                     index += usize::try_from(request.max_blocks).unwrap();
                 }
@@ -951,14 +1236,12 @@ fn external_checkpoint_public_follow_header_and_older_peer_finality() {
 #[test]
 fn adaptive_batch_limit_stays_lowered_after_oversize_reconnect() {
     let mut size = FetchSize::default();
-    for expected in [2, 4, 8, 16, 32, 64, 64] {
-        size.received(FRAME_BYTES / 2 - 1);
-        assert_eq!(size.count, expected);
-    }
-    size.oversized();
-    assert_eq!(size.count, 32);
+    assert_eq!((size.count, size.ceiling), (4, 4));
     size.received(100);
-    assert_eq!(size.count, 32);
+    assert_eq!(size.count, 4);
+    size.oversized();
+    size.received(100);
+    assert_eq!((size.count, size.ceiling), (2, 2));
     for _ in 0..10 {
         size.oversized();
     }

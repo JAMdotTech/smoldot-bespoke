@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later WITH Classpath-exception-2.0
 
-//! PolkaJam chain specifications and trusted checkpoints for GP 0.8.0.
+//! PolkaJam chain specifications and trusted checkpoints for GP 0.8.0 and 0.8.1.
 //!
 //! Hex strings may be bare (PolkaJam's export format) or prefixed with `0x`.
 //! Full genesis state is accepted; only C(4), C(6), C(8), and C(11) are decoded.
@@ -17,7 +17,7 @@ use super::{
     codec::{self, DecodeError},
     finality::AuthoritySet,
     metadata::ValidatorEndpoint,
-    params::Params,
+    params::{Params, ProtocolVersion},
     types::{Ed25519Public, GenesisLightState, Header},
 };
 use alloc::{format, string::String, vec::Vec};
@@ -27,6 +27,9 @@ use serde::Deserialize;
 #[derive(Clone, Debug)]
 pub struct JamChainSpec {
     id: String,
+    announcement_only: bool,
+    capture_up0: bool,
+    pin_bootnode: bool,
     params: Params,
     genesis_header: Header,
     genesis_light_state: GenesisLightState,
@@ -94,6 +97,8 @@ pub enum Error {
         index: usize,
         source: BootNodeError,
     },
+    /// Binding a diagnostic to one peer requires passive mode and one bootnode.
+    InvalidPinnedBootNode,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,6 +165,14 @@ fn json_object<T: serde::de::DeserializeOwned>(json: &[u8]) -> Result<T, serde_j
 #[derive(Deserialize)]
 struct RawSpec {
     id: String,
+    #[serde(default)]
+    protocol_version: ProtocolVersion,
+    #[serde(default)]
+    announcement_only: bool,
+    #[serde(default)]
+    capture_up0: bool,
+    #[serde(default)]
+    pin_bootnode: bool,
     protocol_parameters: String,
     genesis_header: String,
     genesis_state: StateEntries,
@@ -272,11 +285,12 @@ fn check_slot(
 impl JamChainSpec {
     pub fn from_json_bytes(json: &[u8]) -> Result<Self, Error> {
         let raw: RawSpec = json_object(json).map_err(Error::Json)?;
-        let params = decode(
+        let mut params = decode(
             "protocol_parameters",
             &hex_bytes("protocol_parameters", &raw.protocol_parameters)?,
             Params::from_protocol_parameters,
         )?;
+        params.protocol_version = raw.protocol_version;
         // These quantities are divisors or index bounds in downstream Safrole.
         // Do not impose full-node configuration policy on other parameters.
         for (field, zero) in [
@@ -388,8 +402,14 @@ impl JamChainSpec {
                 parse_bootnode(text).map_err(|source| Error::BootNode { index, source })
             })
             .collect::<Result<Vec<BootNode>, _>>()?;
+        if raw.pin_bootnode && (!raw.announcement_only || boot_nodes.len() != 1) {
+            return Err(Error::InvalidPinnedBootNode);
+        }
         Ok(Self {
             id: raw.id,
+            announcement_only: raw.announcement_only,
+            capture_up0: raw.announcement_only && raw.capture_up0,
+            pin_bootnode: raw.pin_bootnode,
             params,
             genesis_header,
             genesis_light_state,
@@ -401,6 +421,21 @@ impl JamChainSpec {
     pub fn id(&self) -> &str {
         &self.id
     }
+    /// Connects for peer announcements without running authenticated header sync.
+    pub fn announcement_only(&self) -> bool {
+        self.announcement_only
+    }
+
+    /// Captures UP0 application frames only in an explicitly passive session.
+    pub fn capture_up0(&self) -> bool {
+        self.capture_up0
+    }
+
+    /// In passive diagnostic mode, dial only the configured bootstrap peer.
+    pub fn pin_bootnode(&self) -> bool {
+        self.pin_bootnode
+    }
+
     pub fn params(&self) -> &Params {
         &self.params
     }
@@ -499,6 +534,65 @@ mod tests {
     };
     use alloc::vec;
     use serde_json::{Value, json};
+
+    #[test]
+    fn capture_up0_requires_explicit_passive_mode() {
+        let (mut value, _, _) = sample(0, false);
+        assert!(!parse(&value).unwrap().capture_up0());
+        value["capture_up0"] = json!(true);
+        assert!(!parse(&value).unwrap().capture_up0());
+        value["announcement_only"] = json!(true);
+        assert!(parse(&value).unwrap().capture_up0());
+        value["capture_up0"] = json!(false);
+        assert!(!parse(&value).unwrap().capture_up0());
+    }
+
+    #[test]
+    fn announcement_only_is_an_explicit_opt_in() {
+        let (mut value, _, _) = sample(0, false);
+        assert!(!parse(&value).unwrap().announcement_only());
+        value["announcement_only"] = json!(false);
+        assert!(!parse(&value).unwrap().announcement_only());
+        value["announcement_only"] = json!(true);
+        assert!(parse(&value).unwrap().announcement_only());
+        value["announcement_only"] = json!("true");
+        assert!(matches!(parse(&value), Err(Error::Json(_))));
+    }
+
+    #[test]
+    fn pin_bootnode_requires_passive_mode_and_exactly_one_bootnode() {
+        let (mut value, _, _) = sample(0, false);
+        assert!(!parse(&value).unwrap().pin_bootnode());
+        value["pin_bootnode"] = json!(true);
+        value["bootnodes_p256"] =
+            json!(["ol3fcnzh4mrqoe4txgpzhgscis75gq6fqnz2hdqs6bnokemdtcwfb@192.0.2.1:443"]);
+        assert!(matches!(parse(&value), Err(Error::InvalidPinnedBootNode)));
+        value["announcement_only"] = json!(true);
+        assert!(parse(&value).unwrap().pin_bootnode());
+        value["bootnodes_p256"] = json!([]);
+        assert!(matches!(parse(&value), Err(Error::InvalidPinnedBootNode)));
+    }
+
+    #[test]
+    fn selects_only_supported_protocol_versions() {
+        let (mut value, _, _) = sample(0, false);
+        assert_eq!(
+            parse(&value).unwrap().params().protocol_version,
+            ProtocolVersion::V080
+        );
+        value["protocol_version"] = json!("0.8.0");
+        assert_eq!(
+            parse(&value).unwrap().params().protocol_version,
+            ProtocolVersion::V080
+        );
+        value["protocol_version"] = json!("0.8.1");
+        assert_eq!(
+            parse(&value).unwrap().params().protocol_version,
+            ProtocolVersion::V081
+        );
+        value["protocol_version"] = json!("0.8.2");
+        assert!(matches!(parse(&value), Err(Error::Json(_))));
+    }
 
     fn parameters() -> Vec<u8> {
         let mut bytes = vec![0; 122];

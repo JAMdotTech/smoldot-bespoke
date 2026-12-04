@@ -62,9 +62,21 @@ fn ed25519_rejects_noncanonical_points() {
                 .is_ok()
         );
         assert!(!ed25519_verify(&bad, b"message", &signature));
+        assert!(ed25519_verify_for_protocol(
+            ProtocolVersion::V081,
+            &bad,
+            b"message",
+            &signature,
+        ));
         let mut bad_signature = signature;
         bad_signature[..32].copy_from_slice(&bad);
         assert!(!ed25519_verify(&identity, b"message", &bad_signature));
+        assert!(ed25519_verify_for_protocol(
+            ProtocolVersion::V081,
+            &identity,
+            b"message",
+            &bad_signature,
+        ));
     }
 }
 

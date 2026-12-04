@@ -10,6 +10,165 @@ use crate::jam::types::{
 use alloc::vec;
 use rstest::rstest;
 
+fn sent_finality_diagnostic(c: &mut Connection, request: FinalityRequest) -> (RequestId, Vec<u8>) {
+    let wire = match &request {
+        FinalityRequest::Justification(hash) => Req::Justification(*hash).wire(),
+        FinalityRequest::Warp(start) => Req::Warp(*start).wire(),
+    };
+    let id = c.request_diagnostic_finality(request).unwrap();
+    let kind = match wire[0] {
+        130 => SubstreamKind::Ce130 { request_id: id },
+        153 => SubstreamKind::Ce153 { request_id: id },
+        _ => unreachable!(),
+    };
+    assert_eq!(c.desired_outgoing_substreams(), Some(kind));
+    c.substream_opened(2, kind).unwrap();
+    assert_eq!(drain(c, 2, 3), (wire.clone(), true));
+    (id, wire)
+}
+
+#[test]
+fn diagnostic_finality_captures_both_message_kinds_after_peer_fin() {
+    for (request, request_bytes, payload) in [
+        (
+            FinalityRequest::Justification([19; 32]),
+            [vec![130, 32, 0, 0, 0], vec![19; 32]].concat(),
+            vec![1, 2, 3, 4],
+        ),
+        (
+            FinalityRequest::Warp(0x0403_0201),
+            vec![153, 4, 0, 0, 0, 1, 2, 3, 4],
+            vec![0],
+        ),
+    ] {
+        let mut c = connected();
+        let (request_id, request_wire) = sent_finality_diagnostic(&mut c, request);
+        assert_eq!(request_wire, request_bytes);
+        let response_wire = frame(&payload);
+        assert!(feed(&mut c, 2, &response_wire, 1).is_empty());
+        assert_eq!(
+            c.read_write(2, &[], true, &mut []).event,
+            Some(Event::DiagnosticFinalityResponse {
+                request_id,
+                payload: Ok(payload),
+                request_wire,
+                response_wire,
+            })
+        );
+        assert_eq!(c.streams.len(), 1);
+    }
+}
+
+#[test]
+fn diagnostic_finality_retains_bounded_malformed_response_bytes() {
+    for diagnostic in [
+        FinalityRequest::Justification([19; 32]),
+        FinalityRequest::Warp(5),
+    ] {
+        for (response_wire, error) in [
+            (Vec::new(), ProtocolError::UnexpectedFin),
+            (vec![2, 0], ProtocolError::UnexpectedFin),
+            (vec![2, 0, 0, 0, 9], ProtocolError::UnexpectedFin),
+            (
+                [frame(&[9]), frame(&[])].concat(),
+                ProtocolError::TrailingResponse,
+            ),
+        ] {
+            let mut c = connected();
+            let (request_id, request_wire) = sent_finality_diagnostic(&mut c, diagnostic.clone());
+            assert!(feed(&mut c, 2, &response_wire, 1).is_empty());
+            let fin = c.read_write(2, &[], true, &mut []);
+            assert!(!fin.reset);
+            assert_eq!(
+                fin.event,
+                Some(Event::DiagnosticFinalityResponse {
+                    request_id,
+                    payload: Err(error),
+                    request_wire,
+                    response_wire,
+                })
+            );
+            assert_eq!(c.streams.len(), 1);
+            assert!(c.request_blocks(request()).is_ok());
+        }
+    }
+}
+
+#[test]
+fn diagnostic_finality_caps_both_protocols_and_preserves_up0() {
+    let max = 1024 * 1024;
+    for diagnostic in [
+        FinalityRequest::Justification([19; 32]),
+        FinalityRequest::Warp(5),
+    ] {
+        let mut c = connection_with(|limits| {
+            limits.max_message_size = 2 * max;
+            limits.max_warp_message_size = 8 * max;
+        })
+        .unwrap();
+        open_up(&mut c);
+        let (request_id, request_wire) = sent_finality_diagnostic(&mut c, diagnostic.clone());
+        let payload = vec![0; max];
+        let response_wire = frame(&payload);
+        assert_eq!(
+            c.read_write(2, &response_wire, true, &mut []).event,
+            Some(Event::DiagnosticFinalityResponse {
+                request_id,
+                payload: Ok(payload),
+                request_wire,
+                response_wire,
+            })
+        );
+        let (request_id, _) = sent_finality_diagnostic(&mut c, diagnostic);
+        let oversize = u32::try_from(max + 1).unwrap().to_le_bytes();
+        let progress = c.read_write(2, &oversize, false, &mut []);
+        assert!(progress.reset);
+        assert_eq!(
+            progress.event,
+            Some(Event::RequestFailed {
+                request_id,
+                reason: RequestError::ResponseTooLarge
+            })
+        );
+        assert_eq!(c.streams.len(), 1);
+        assert!(c.request_blocks(request()).is_ok());
+    }
+}
+
+#[test]
+fn diagnostic_finality_shares_pending_budget_and_releases_cancelled_or_reset_streams() {
+    let mut c = connected();
+    let (request_id, _) = sent_finality_diagnostic(&mut c, FinalityRequest::Warp(0));
+    c.request_blocks(request()).unwrap();
+    assert_eq!(
+        c.request_diagnostic_finality(FinalityRequest::Justification([19; 32])),
+        Err(Error::Limit)
+    );
+    assert_eq!(
+        c.cancel_request(request_id, RequestError::Cancelled),
+        Ok((
+            Some(2),
+            Event::RequestFailed {
+                request_id,
+                reason: RequestError::Cancelled
+            }
+        ))
+    );
+    assert!(c.substream_reset(2, RequestError::NoData).is_none());
+    let mut c = connected();
+    let (request_id, _) =
+        sent_finality_diagnostic(&mut c, FinalityRequest::Justification([19; 32]));
+    assert_eq!(
+        c.substream_reset(2, RequestError::NoData),
+        Some(Event::RequestFailed {
+            request_id,
+            reason: RequestError::NoData
+        })
+    );
+    assert_eq!(c.streams.len(), 1);
+    assert!(c.request_warp(0).is_ok());
+}
+
 #[test]
 fn ce153_wire_fin_fragmentation_and_separate_budget() {
     for chunk in [1, 3, 17, 8192] {
@@ -200,7 +359,9 @@ fn state_two_messages_then_fin_fragmented() {
                 response: StateResponse {
                     nodes: vec![],
                     entries: vec![]
-                }
+                },
+                request_wire: Req::State(state_request()).wire(),
+                response_wire: [frame(&[]), frame(&[])].concat(),
             })
         );
     }
@@ -295,17 +456,175 @@ fn captured_ce129_frames_and_no_data_reset() {
                 let Some(Event::StateResponse {
                     request_id,
                     response,
+                    request_wire,
+                    response_wire,
                 }) = c.read_write(2, &[], true, &mut []).event
                 else {
                     panic!("missing CE129 response on FIN")
                 };
                 assert_eq!(request_id, id);
+                assert_eq!(request_wire, sent);
+                assert_eq!(response_wire, wire);
                 let root = test_support::json_array(&item["root"]);
                 let verified = crate::jam::trie::verify_range(&root, &request, &response).unwrap();
                 assert_eq!(hex::encode(verified.complete_to), item["complete_to"]);
             }
         }
     }
+}
+
+fn sent_state_diagnostic(c: &mut Connection, request: StateRequest) -> (RequestId, Vec<u8>) {
+    let wire = Req::State(request.clone()).wire();
+    let id = c.request_diagnostic_state(request).unwrap();
+    let kind = SubstreamKind::Ce129 { request_id: id };
+    assert_eq!(c.desired_outgoing_substreams(), Some(kind));
+    c.substream_opened(2, kind).unwrap();
+    assert_eq!(drain(c, 2, 7), (wire.clone(), true));
+    (id, wire)
+}
+
+#[test]
+fn diagnostic_ce129_preserves_exact_max_size_and_both_empty_frames() {
+    let mut c = connected();
+    let mut request = state_request();
+    request.max_size = 0;
+    assert_eq!(c.request_state(request.clone()), Err(Error::InvalidRequest));
+    let mut invalid = request.clone();
+    core::mem::swap(&mut invalid.start, &mut invalid.end);
+    assert_eq!(
+        c.request_diagnostic_state(invalid),
+        Err(Error::InvalidRequest)
+    );
+
+    for max_size in [0, u32::MAX] {
+        let request = StateRequest {
+            max_size,
+            ..request.clone()
+        };
+        let (request_id, request_wire) = sent_state_diagnostic(&mut c, request);
+        assert_eq!(request_wire.len(), 103);
+        assert_eq!(&request_wire[99..], &max_size.to_le_bytes());
+        let response_wire = [frame(&[]), frame(&[])].concat();
+        assert!(feed(&mut c, 2, &response_wire, 1).is_empty());
+        assert_eq!(
+            c.read_write(2, &[], true, &mut []).event,
+            Some(Event::DiagnosticStateResponse {
+                request_id,
+                response: Ok(StateResponse {
+                    nodes: Vec::new(),
+                    entries: Vec::new()
+                }),
+                request_wire,
+                response_wire,
+            })
+        );
+        assert_eq!(c.streams.len(), 1);
+    }
+}
+
+#[test]
+fn diagnostic_ce129_captures_real_two_frame_response_after_fin() {
+    let capture: serde_json::Value =
+        serde_json::from_str(include_str!("../trie/fixtures/polkajam-ce129.json")).unwrap();
+    let item = capture["exchanges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item.get("response_frame_hex").is_some())
+        .unwrap();
+    let request_frame = test_support::json_bytes(&item["request_frame_hex"]);
+    let request = StateRequest {
+        block: request_frame[4..36].try_into().unwrap(),
+        start: request_frame[36..67].try_into().unwrap(),
+        end: request_frame[67..98].try_into().unwrap(),
+        max_size: u32::from_le_bytes(request_frame[98..102].try_into().unwrap()),
+    };
+    let mut c = connection_with(|limits| limits.max_message_size = 1024 * 1024).unwrap();
+    open_up(&mut c);
+    let (id, sent_wire) = sent_state_diagnostic(&mut c, request.clone());
+    assert_eq!(sent_wire, [&[129], request_frame.as_slice()].concat());
+    let captured_response = test_support::json_bytes(&item["response_frame_hex"]);
+    assert!(feed(&mut c, 2, &captured_response, 3).is_empty());
+    let Some(Event::DiagnosticStateResponse {
+        request_id,
+        response: Ok(response),
+        request_wire,
+        response_wire,
+    }) = c.read_write(2, &[], true, &mut []).event
+    else {
+        panic!("diagnostic state response did not complete successfully on FIN");
+    };
+    assert_eq!(request_id, id);
+    assert_eq!(request_wire, sent_wire);
+    assert_eq!(response_wire, captured_response);
+    let root = test_support::json_array(&item["root"]);
+    let verified = crate::jam::trie::verify_range(&root, &request, &response).unwrap();
+    assert_eq!(hex::encode(verified.complete_to), item["complete_to"]);
+}
+
+#[test]
+fn diagnostic_ce129_preserves_malformed_wire_and_up0() {
+    for (response_wire, error) in [
+        (Vec::new(), ProtocolError::UnexpectedFin),
+        (vec![2, 0], ProtocolError::UnexpectedFin),
+        (
+            [frame(&[]), vec![2, 0, 0, 0, 7]].concat(),
+            ProtocolError::UnexpectedFin,
+        ),
+        (
+            [frame(&[7]), frame(&[])].concat(),
+            ProtocolError::Decode(DecodeError::UnexpectedEnd),
+        ),
+        (
+            [frame(&[]), frame(&[]), frame(&[])].concat(),
+            ProtocolError::TrailingResponse,
+        ),
+    ] {
+        let mut c = connected();
+        let (request_id, request_wire) = sent_state_diagnostic(&mut c, state_request());
+        assert!(feed(&mut c, 2, &response_wire, 1).is_empty());
+        let fin = c.read_write(2, &[], true, &mut []);
+        assert!(!fin.reset);
+        assert_eq!(
+            fin.event,
+            Some(Event::DiagnosticStateResponse {
+                request_id,
+                response: Err(error),
+                request_wire,
+                response_wire,
+            })
+        );
+        assert_eq!(c.streams.len(), 1);
+        assert!(c.request_state(state_request()).is_ok());
+    }
+}
+
+#[test]
+fn diagnostic_ce129_oversize_or_no_data_resets_only_its_stream() {
+    let mut c = connected();
+    let (request_id, _) = sent_state_diagnostic(&mut c, state_request());
+    let response = [frame(&[]), 4097u32.to_le_bytes().to_vec()].concat();
+    let progress = c.read_write(2, &response, false, &mut []);
+    assert!(progress.reset);
+    assert_eq!(
+        progress.event,
+        Some(Event::RequestFailed {
+            request_id,
+            reason: RequestError::ResponseTooLarge
+        })
+    );
+    assert_eq!(c.streams.len(), 1);
+
+    let (request_id, _) = sent_state_diagnostic(&mut c, state_request());
+    assert_eq!(
+        c.substream_reset(2, RequestError::NoData),
+        Some(Event::RequestFailed {
+            request_id,
+            reason: RequestError::NoData
+        })
+    );
+    assert_eq!(c.streams.len(), 1);
+    assert!(c.request_state(state_request()).is_ok());
 }
 
 fn open_up(c: &mut Connection) {
@@ -413,6 +732,51 @@ fn feed(c: &mut Connection, id: SubstreamId, bytes: &[u8], width: usize) -> Vec<
         }
     }
     events
+}
+
+#[test]
+fn capture_up0_observes_original_frames_once_with_either_stream_opener() {
+    let handshake_frame = frame(&handshake().encode());
+    let announcement = Announcement { header: block().header, final_: handshake().final_ };
+    let announcement_frame = frame(&announcement.encode(&tiny_params()));
+    let malformed = frame(&[0xff]);
+    for incoming in [false, true] {
+        let mut c = connection();
+        if incoming {
+            c.substream_incoming(1).unwrap();
+        } else {
+            open_up(&mut c);
+        }
+        let mut peer_handshake = if incoming { vec![0] } else { vec![] };
+        peer_handshake.extend(&handshake_frame);
+        let mut local_handshake = if incoming { vec![] } else { vec![0] };
+        local_handshake.extend(&handshake_frame);
+        let peer = [peer_handshake.clone(), announcement_frame.clone(), malformed.clone()].concat();
+        let mut output = Vec::new();
+        let mut received = Vec::new();
+        let mut sent = Vec::new();
+        let mut events = Vec::new();
+        for byte in peer {
+            let mut out = [0; 1];
+            let progress = c.read_write_capturing_up0(1, &[byte], false, &mut out, |frame| {
+                let frames = if frame.send { &mut sent } else { &mut received };
+                frames.push((frame.handshake, frame.includes_kind, frame.wire.to_vec()));
+            });
+            assert_eq!(progress.read, 1);
+            output.extend_from_slice(&out[..progress.written]);
+            events.extend(progress.event);
+        }
+        assert_eq!(sent, [(true, !incoming, local_handshake.clone())]);
+        assert_eq!(output, local_handshake);
+        assert_eq!(received, [
+            (true, incoming, peer_handshake),
+            (false, false, announcement_frame.clone()),
+            (false, false, malformed.clone()),
+        ]);
+        assert!(matches!(events.as_slice(), [
+            Event::HandshakeReceived(_), Event::Announcement(_), Event::ProtocolError(_),
+        ]));
+    }
 }
 
 #[test]
@@ -724,20 +1088,29 @@ fn malformed_payloads_oversize_and_trailing_frames() {
             Some(Event::ProtocolError(ProtocolError::Decode(_)))
         ));
     }
-    for ce in [false, true] {
-        let mut c = connected();
-        let id = if ce {
-            sent(&mut c, Req::Blocks(request()));
-            2
-        } else {
-            1
-        };
-        assert_eq!(
-            c.read_write(id, &u32::MAX.to_le_bytes(), false, &mut [])
-                .event,
-            Some(Event::ProtocolError(ProtocolError::MessageTooLarge))
-        );
-    }
+    let mut c = connected();
+    let oversize = u32::MAX.to_le_bytes();
+    let request_id = sent(&mut c, Req::Blocks(request()));
+    let p = c.read_write(2, &oversize, false, &mut []);
+    assert!(p.reset);
+    assert_eq!(p.read, 4);
+    assert_eq!(
+        p.event,
+        Some(Event::RequestFailed {
+            request_id,
+            reason: RequestError::ResponseTooLarge
+        })
+    );
+    // The same connection keeps UP0 and can accept a smaller CE128 retry.
+    assert_eq!(
+        feed(&mut c, 1, &frame(&handshake().encode()), 1),
+        vec![Event::HandshakeReceived(handshake())]
+    );
+    assert!(c.request_blocks(request()).is_ok());
+    assert_eq!(
+        c.read_write(1, &oversize, false, &mut []).event,
+        Some(Event::ProtocolError(ProtocolError::MessageTooLarge))
+    );
     for together in [false, true] {
         let mut c = connected();
         sent(&mut c, Req::Blocks(request()));
@@ -1118,9 +1491,13 @@ fn exact_response_budget_and_all_stream_kind_bytes() {
             );
         } else {
             assert_eq!(p.read, 4);
+            assert!(p.reset);
             assert_eq!(
                 p.event,
-                Some(Event::ProtocolError(ProtocolError::MessageTooLarge))
+                Some(Event::RequestFailed {
+                    request_id: id,
+                    reason: RequestError::ResponseTooLarge
+                })
             );
         }
     }
@@ -1451,6 +1828,163 @@ fn captured_request(c: &mut Connection, request_frame: &[u8]) -> RequestId {
     );
     assert_eq!(drain(c, 2, 7), ([&[128], request_frame].concat(), true));
     id
+}
+
+fn sent_diagnostic(c: &mut Connection, request: BlockRequest) -> (RequestId, Vec<u8>) {
+    let wire = Req::Blocks(request.clone()).wire();
+    let id = c.request_diagnostic_blocks(request).unwrap();
+    let kind = SubstreamKind::Ce128 { request_id: id };
+    assert_eq!(c.desired_outgoing_substreams(), Some(kind));
+    c.substream_opened(2, kind).unwrap();
+    assert_eq!(drain(c, 2, 7), (wire.clone(), true));
+    (id, wire)
+}
+
+#[test]
+fn diagnostic_ce128_zero_captures_clean_empty_frame() {
+    let mut c = connected();
+    let request = BlockRequest {
+        max_blocks: 0,
+        ..request()
+    };
+    assert_eq!(
+        c.request_blocks(request.clone()),
+        Err(Error::InvalidRequest)
+    );
+    let (request_id, request_wire) = sent_diagnostic(&mut c, request);
+    let response_wire = frame(&[]);
+    assert!(feed(&mut c, 2, &response_wire, 1).is_empty());
+    assert_eq!(
+        c.read_write(2, &[], true, &mut []).event,
+        Some(Event::DiagnosticBlockResponse {
+            request_id,
+            blocks: Ok(Vec::new()),
+            request_wire,
+            response_wire,
+        })
+    );
+    assert_eq!(c.streams.len(), 1);
+}
+
+#[rstest]
+fn diagnostic_ce128_captures_multiblock_frame_after_fin(captured_ce128: Ce128) {
+    let capture = captured_ce128;
+    let mut c = captured_connection(&capture);
+    let request = BlockRequest::decode(&capture.request_frame[4..]).unwrap();
+    let (id, expected_request) = sent_diagnostic(&mut c, request);
+    assert!(feed(&mut c, 2, &capture.wire, 3).is_empty());
+    let Some(Event::DiagnosticBlockResponse {
+        request_id,
+        blocks: Ok(blocks),
+        request_wire,
+        response_wire,
+    }) = c.read_write(2, &[], true, &mut []).event
+    else {
+        panic!("diagnostic did not complete successfully on FIN");
+    };
+    assert_eq!(request_id, id);
+    assert_eq!(request_wire, expected_request);
+    assert_eq!(response_wire, capture.wire);
+    assert_eq!(blocks.len(), capture.blocks.len());
+    for (block, expected) in blocks.iter().zip(&capture.blocks) {
+        assert_eq!(
+            hex::encode(block.header.hash(&capture.params)),
+            expected.header_hash
+        );
+    }
+    assert_eq!(c.streams.len(), 1);
+}
+
+#[test]
+fn diagnostic_ce128_preserves_bounded_malformed_wire() {
+    for (response_wire, error) in [
+        (Vec::new(), ProtocolError::UnexpectedFin),
+        (vec![2, 0], ProtocolError::UnexpectedFin),
+        (vec![2, 0, 0, 0, 7], ProtocolError::UnexpectedFin),
+        (
+            frame(&[7]),
+            ProtocolError::Decode(DecodeError::UnexpectedEnd),
+        ),
+        (
+            [frame(&[]), vec![7, 9]].concat(),
+            ProtocolError::TrailingResponse,
+        ),
+    ] {
+        let mut c = connected();
+        let (request_id, request_wire) = sent_diagnostic(&mut c, request());
+        assert!(feed(&mut c, 2, &response_wire, 1).is_empty());
+        let fin = c.read_write(2, &[], true, &mut []);
+        assert!(!fin.reset);
+        assert_eq!(
+            fin.event,
+            Some(Event::DiagnosticBlockResponse {
+                request_id,
+                blocks: Err(error),
+                request_wire,
+                response_wire,
+            })
+        );
+        assert_eq!(c.streams.len(), 1);
+        assert!(c.request_blocks(request()).is_ok());
+    }
+}
+
+#[rstest]
+fn diagnostic_ce128_count_and_hash_mismatches_are_request_local(captured_ce128: Ce128) {
+    let capture = captured_ce128;
+    let original_request = BlockRequest::decode(&capture.request_frame[4..]).unwrap();
+    let count_request = BlockRequest {
+        max_blocks: 1,
+        ..original_request.clone()
+    };
+    let mut incorrect_link = capture.wire.clone();
+    incorrect_link[4] ^= 1;
+    for (diagnostic_request, response_wire, error) in [
+        (
+            count_request,
+            capture.wire.clone(),
+            ProtocolError::Decode(DecodeError::BlockCountLimit),
+        ),
+        (
+            original_request,
+            incorrect_link,
+            ProtocolError::ResponseMismatch,
+        ),
+    ] {
+        let mut c = captured_connection(&capture);
+        let (request_id, request_wire) = sent_diagnostic(&mut c, diagnostic_request);
+        let fin = c.read_write(2, &response_wire, true, &mut []);
+        assert!(!fin.reset);
+        assert_eq!(fin.read, response_wire.len());
+        assert_eq!(
+            fin.event,
+            Some(Event::DiagnosticBlockResponse {
+                request_id,
+                blocks: Err(error),
+                request_wire,
+                response_wire,
+            })
+        );
+        assert_eq!(c.streams.len(), 1);
+        assert!(c.request_blocks(request()).is_ok());
+    }
+}
+
+#[test]
+fn diagnostic_ce128_oversize_resets_only_its_stream() {
+    let mut c = connected();
+    let (request_id, _) = sent_diagnostic(&mut c, request());
+    let progress = c.read_write(2, &4097u32.to_le_bytes(), false, &mut []);
+    assert!(progress.reset);
+    assert_eq!(
+        progress.event,
+        Some(Event::RequestFailed {
+            request_id,
+            reason: RequestError::ResponseTooLarge
+        })
+    );
+    assert_eq!(c.streams.len(), 1);
+    assert!(c.request_blocks(request()).is_ok());
 }
 
 #[rstest]

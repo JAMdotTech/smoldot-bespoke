@@ -322,3 +322,62 @@ fn jam_pin_budget_and_finality_preserve_pinned_headers() {
         assert_eq!(follow.finalized_pinned_remaining, JAM_PIN_COUNT);
     });
 }
+
+#[test]
+fn ce128_diagnostic_json_returns_header_bytes_and_preserves_total_response_size() {
+    let response = ce128_diagnostic_json(sync_service::jam::Ce128Diagnostic {
+        target: [0x33; 32],
+        parent: [0x22; 32],
+        returned_slot: 17,
+        encoded_header: vec![0x00, 0xa5, 0xff],
+        encoded_extrinsics: [vec![0], vec![1, 0, 0, 0, 0, 1, 0xff], vec![0], vec![0], vec![0; 3]],
+        response_bytes: 16,
+    });
+    assert_eq!(response["encodedHeader"], serde_json::json!("0x00a5ff"));
+    assert_eq!(response["encodedExtrinsics"], serde_json::json!({
+        "tickets": "0x00", "preimages": "0x010000000001ff", "guarantees": "0x00",
+        "assurances": "0x00", "disputes": "0x000000",
+    }));
+    assert_eq!(response["responseBytes"], serde_json::json!(16));
+    assert_eq!(response["returnedSlot"], serde_json::json!(17));
+}
+
+#[test]
+fn ce129_diagnostic_json_keeps_captured_application_frames_distinct_from_value() {
+    let mut request_wire = vec![129, 98, 0, 0, 0];
+    request_wire.extend([0; 98]);
+    let response_wire = vec![2, 0, 0, 0, 0xaa, 0xbb, 1, 0, 0, 0, 0xcc];
+    let response = ce129_diagnostic_json(sync_service::jam::Ce129Diagnostic {
+        key: 11,
+        block: [0x44; 32],
+        value: 9_998_628u32.to_le_bytes().to_vec(),
+        request_wire: request_wire.clone(),
+        response_wire: response_wire.clone(),
+    });
+
+    assert_eq!(response["value"], serde_json::json!("0x24919800"));
+    assert_eq!(response["responseBytes"], serde_json::json!(4));
+    assert_eq!(
+        response["wire"]["scope"],
+        serde_json::json!("jamnp-ce-application-substream")
+    );
+    assert_eq!(
+        response["wire"]["transportBytes"],
+        serde_json::json!("not-captured")
+    );
+    assert_eq!(
+        response["wire"]["request"]["hex"],
+        serde_json::json!(format!("0x{}", hex::encode(request_wire)))
+    );
+    assert_eq!(
+        response["wire"]["response"]["hex"],
+        serde_json::json!(format!("0x{}", hex::encode(response_wire)))
+    );
+    assert_eq!(
+        response["wire"]["response"]["frames"],
+        serde_json::json!([
+            {"name":"proof-nodes", "offset":0, "byteLength":6, "payloadByteLength":2},
+            {"name":"entries", "offset":6, "byteLength":5, "payloadByteLength":1},
+        ])
+    );
+}

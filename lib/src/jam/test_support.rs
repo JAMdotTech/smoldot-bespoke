@@ -5,7 +5,7 @@
 use super::{
     codec::{self, DecodeError},
     finality::Target,
-    params::Params,
+    params::{Params, ProtocolVersion},
     tree::{HeaderTree, Insert, InsertError, VerifySuccess},
     types::{Hash, Header},
 };
@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 /// The parameters of PolkaJam's tiny test network.
 pub(crate) fn tiny_params() -> Params {
     Params {
+        protocol_version: ProtocolVersion::V080,
         epoch_len: 12,
         max_validators: 6,
         slot_seconds: 6,

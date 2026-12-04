@@ -612,6 +612,20 @@ fn bootnodes_and_genesis_validators_seed_one_pool() {
 }
 
 #[test]
+fn pinned_passive_bootnode_excludes_genesis_candidates() {
+    let mut spec = dev_spec_with_bootnode();
+    spec["announcement_only"] = json!(true);
+    spec["pin_bootnode"] = json!(true);
+    let config = config_of(&spec).unwrap();
+    assert!(config.announcement_only);
+    assert_eq!(config.peers.len(), 1);
+    assert!(config.genesis.is_empty());
+    let mut pool = Pool::new(config.peers, config.genesis, 6);
+    assert_eq!(acquired(&mut pool, 0).port, 40000);
+    assert!(matches!(pool.acquire(1, Duration::ZERO), Acquire::Wait(_)));
+}
+
+#[test]
 fn either_source_alone_is_enough_and_a_bootnode_wins_an_overlap() {
     // Genesis only: no bootnodes at all.
     let mut spec = dev_spec_with_bootnode();

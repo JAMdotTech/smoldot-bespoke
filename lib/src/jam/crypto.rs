@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later WITH Classpath-exception-2.0
 
-//! Verification-only cryptographic primitives for Gray Paper 0.8.0.
+//! Verification-only cryptographic primitives for Gray Paper 0.8.0 and 0.8.1.
 //!
 //! Context construction and author/slot authorization belong to the caller. This
-//! module verifies single-signer IETF VRFs, not ring VRFs or header consensus.
+//! module verifies single-signer IETF and Thin VRFs. Header consensus is separate.
 
+use super::params::ProtocolVersion;
 use ark_vrf::{
     ietf::Verifier as _,
     reexports::ark_serialize::{CanonicalDeserialize, CanonicalSerialize},
@@ -23,7 +24,7 @@ pub fn blake2b_256(data: &[u8]) -> [u8; 32] {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VrfOutput(pub [u8; 32]);
 
-/// An invalid encoding, input, or IETF VRF proof.
+/// An invalid encoding, input, or VRF proof.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VrfError {
     /// Noncanonical encoding, invalid curve point/subgroup, or identity key/output.
@@ -74,6 +75,37 @@ pub fn bandersnatch_vrf_verify(
     Ok(VrfOutput(bytes))
 }
 
+/// Verifies a signature using the suite declared by the trusted chain specification.
+pub fn bandersnatch_vrf_verify_for_protocol(
+    protocol: ProtocolVersion,
+    public: &[u8; 32],
+    context: &[u8],
+    aux: &[u8],
+    signature: &[u8; 96],
+) -> Result<VrfOutput, VrfError> {
+    match protocol {
+        ProtocolVersion::V080 => bandersnatch_vrf_verify(public, context, aux, signature),
+        ProtocolVersion::V081 => {
+            use ark_vrf_thin::{
+                reexports::ark_serialize::CanonicalDeserialize as _,
+                suites::bandersnatch::{Input, Output, Public, ThinProof, VrfIo},
+            };
+
+            let public = Public::deserialize_compressed(&public[..])
+                .map_err(|_| VrfError::InvalidEncoding)?;
+            let output = Output::deserialize_compressed(&signature[..32])
+                .map_err(|_| VrfError::InvalidEncoding)?;
+            let proof = ThinProof::deserialize_compressed(&signature[32..])
+                .map_err(|_| VrfError::InvalidEncoding)?;
+            let input = Input::new(context).map_err(|_| VrfError::InvalidInput)?;
+            public
+                .verify_thin(VrfIo { input, output }, aux, &proof)
+                .map_err(|_| VrfError::VerificationFailed)?;
+            Ok(VrfOutput(output.hash()))
+        }
+    }
+}
+
 fn decode_canonical<T: CanonicalDeserialize + CanonicalSerialize, const N: usize>(
     bytes: &[u8],
 ) -> Result<T, VrfError> {
@@ -93,11 +125,23 @@ fn decode_canonical<T: CanonicalDeserialize + CanonicalSerialize, const N: usize
 /// Verifies Ed25519 with canonical RFC8032 point encodings and Zebra's
 /// cofactored verification equation, as permitted by RFC8032 section 5.1.7.
 pub fn ed25519_verify(public: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool {
-    let mut r = [0; 32];
-    r.copy_from_slice(&signature[..32]);
-    if !ed25519_point_is_canonical(public) || !ed25519_point_is_canonical(&r) {
-        return false;
+    ed25519_verify_for_protocol(ProtocolVersion::V080, public, message, signature)
+}
+
+pub fn ed25519_verify_for_protocol(
+    protocol: ProtocolVersion,
+    public: &[u8; 32],
+    message: &[u8],
+    signature: &[u8; 64],
+) -> bool {
+    if protocol == ProtocolVersion::V080 {
+        let mut r = [0; 32];
+        r.copy_from_slice(&signature[..32]);
+        if !ed25519_point_is_canonical(public) || !ed25519_point_is_canonical(&r) {
+            return false;
+        }
     }
+    // GP 0.8.1 uses Zebra's ZIP 215 point decoding and cofactored equation.
     let Ok(public) = ed25519_zebra::VerificationKey::try_from(*public) else {
         return false;
     };

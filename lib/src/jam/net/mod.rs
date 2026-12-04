@@ -33,6 +33,7 @@ mod ce128;
 mod ce129;
 mod ce130;
 mod ce153;
+mod diagnostic_finality;
 mod framing;
 mod up0;
 
@@ -50,6 +51,13 @@ pub type SubstreamId = u64;
 /// Monotonic, connection-local request token; never reused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RequestId(u64);
+
+/// A manually requested CE130 or CE153 exchange.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FinalityRequest {
+    Justification(Hash),
+    Warp(u32),
+}
 
 /// Hard local budgets, including streams waiting for their kind byte.
 #[derive(Clone, Debug)]
@@ -108,6 +116,8 @@ pub enum Error {
 pub enum RequestError {
     /// The peer returned a valid empty block sequence and cleanly finished.
     NoBlocks,
+    /// The response exceeded the local frame budget for an isolated request.
+    ResponseTooLarge,
     /// The peer reset the stream with JAMNP-S `NoData`: it does not hold what was asked for.
     NoData,
     /// The peer reset the stream with a transient code (busy, concurrency, rate limit,
@@ -128,15 +138,37 @@ pub enum RequestError {
 #[allow(clippy::large_enum_variant)]
 pub enum Event {
     /// Decoded but unverified state proof, emitted only after both messages and FIN.
+    /// `request_wire` and `response_wire` are the exact JAM CE application
+    /// substream bytes, not WebTransport, QUIC, or TLS packets.
     StateResponse {
         request_id: RequestId,
         response: StateResponse,
+        request_wire: Vec<u8>,
+        response_wire: Vec<u8>,
+    },
+    /// An explicit CE129 diagnostic completed with peer FIN, including the
+    /// exact JAM application stream bytes of any bounded malformed response.
+    /// A decoded range remains unverified.
+    DiagnosticStateResponse {
+        request_id: RequestId,
+        response: Result<StateResponse, ProtocolError>,
+        request_wire: Vec<u8>,
+        response_wire: Vec<u8>,
     },
     HandshakeReceived(Handshake),
     Announcement(Announcement),
     BlockResponse {
         request_id: RequestId,
         blocks: Vec<Block>,
+    },
+    /// A CE128 diagnostic exchange completed with peer FIN. The wire fields
+    /// contain the exact JAM application stream bytes, including any bounded
+    /// malformed response. Neither decoded nor raw data is consensus-verified.
+    DiagnosticBlockResponse {
+        request_id: RequestId,
+        blocks: Result<Vec<Block>, ProtocolError>,
+        request_wire: Vec<u8>,
+        response_wire: Vec<u8>,
     },
     /// Raw CE130 proof bytes, emitted only after the response FIN. This is not
     /// evidence of finality. Verify the proof against `target` and trusted authorities.
@@ -150,6 +182,14 @@ pub enum Event {
         request_id: RequestId,
         start_set_id: u32,
         fragments: Vec<u8>,
+    },
+    /// Exact application-stream bytes for a bounded diagnostic CE130 or CE153
+    /// exchange. The framing may be malformed. A decoded payload is unverified.
+    DiagnosticFinalityResponse {
+        request_id: RequestId,
+        payload: Result<Vec<u8>, ProtocolError>,
+        request_wire: Vec<u8>,
+        response_wire: Vec<u8>,
     },
     RequestFailed {
         request_id: RequestId,
@@ -179,19 +219,31 @@ struct Pending {
     opening: bool,
 }
 enum Request {
-    State(StateRequest),
-    Block(BlockRequest),
+    State {
+        request: StateRequest,
+        diagnostic: bool,
+    },
+    Block {
+        request: BlockRequest,
+        diagnostic: bool,
+    },
     Justification(Hash),
     Warp(u32),
+    DiagnosticFinality(FinalityRequest),
 }
 
 impl Request {
     fn kind(&self, request_id: RequestId) -> SubstreamKind {
         match self {
-            Self::State(_) => SubstreamKind::Ce129 { request_id },
-            Self::Block(_) => SubstreamKind::Ce128 { request_id },
-            Self::Justification(_) => SubstreamKind::Ce130 { request_id },
-            Self::Warp(_) => SubstreamKind::Ce153 { request_id },
+            Self::State { .. } => SubstreamKind::Ce129 { request_id },
+            Self::Block { .. } => SubstreamKind::Ce128 { request_id },
+            Self::Justification(_)
+            | Self::DiagnosticFinality(FinalityRequest::Justification(_)) => {
+                SubstreamKind::Ce130 { request_id }
+            }
+            Self::Warp(_) | Self::DiagnosticFinality(FinalityRequest::Warp(_)) => {
+                SubstreamKind::Ce153 { request_id }
+            }
         }
     }
 }
@@ -203,6 +255,7 @@ enum Stream {
     Ce128(Box<ce128::Ce128>),
     Ce130(Box<ce130::Ce130>),
     Ce153(Box<ce153::Ce153>),
+    DiagnosticFinality(Box<diagnostic_finality::Exchange>),
 }
 #[derive(PartialEq, Eq)]
 enum UpState {
@@ -221,6 +274,14 @@ pub struct Connection {
     pending: Vec<Pending>,
     next_request: u64,
     closed: bool,
+}
+
+/// One full UP0 application frame observed on its actual sender's byte stream.
+pub struct Up0Capture<'a> {
+    pub send: bool,
+    pub handshake: bool,
+    pub includes_kind: bool,
+    pub wire: &'a [u8],
 }
 
 impl Connection {
@@ -294,7 +355,7 @@ impl Connection {
                 if self.up != UpState::Opening {
                     return Err(Error::InvalidState);
                 }
-                let stream = up0::Up0::new(&self.handshake, true, self.limits.max_message_size)
+                let stream = up0::Up0::new(&self.handshake, None, self.limits.max_message_size)
                     .map_err(Error::Protocol)?;
                 self.up = UpState::Active;
                 Stream::Up0(stream)
@@ -309,15 +370,27 @@ impl Connection {
                     .position(|p| p.id == request_id && p.opening && p.request.kind(p.id) == kind)
                     .ok_or(Error::InvalidState)?;
                 let stream = match &self.pending[position].request {
-                    Request::State(request) => Stream::Ce129(Box::new(
-                        ce129::Ce129::new(request_id, request, self.limits.max_message_size)
-                            .map_err(Error::Protocol)?,
+                    Request::State {
+                        request,
+                        diagnostic,
+                    } => Stream::Ce129(Box::new(
+                        ce129::Ce129::new(
+                            request_id,
+                            request,
+                            self.limits.max_message_size,
+                            *diagnostic,
+                        )
+                        .map_err(Error::Protocol)?,
                     )),
-                    Request::Block(request) => Stream::Ce128(Box::new(
+                    Request::Block {
+                        request,
+                        diagnostic,
+                    } => Stream::Ce128(Box::new(
                         ce128::Ce128::new(
                             request_id,
                             request.clone(),
                             self.limits.max_message_size,
+                            *diagnostic,
                         )
                         .map_err(Error::Protocol)?,
                     )),
@@ -327,6 +400,10 @@ impl Connection {
                     )),
                     Request::Warp(start) => Stream::Ce153(Box::new(
                         ce153::Ce153::new(request_id, *start, self.limits.max_warp_message_size)
+                            .map_err(Error::Protocol)?,
+                    )),
+                    Request::DiagnosticFinality(request) => Stream::DiagnosticFinality(Box::new(
+                        diagnostic_finality::Exchange::new(request_id, request, &self.limits)
                             .map_err(Error::Protocol)?,
                     )),
                 };
@@ -391,7 +468,20 @@ impl Connection {
         if request.max_blocks == 0 {
             return Err(Error::InvalidRequest);
         }
-        self.queue_request(Request::Block(request))
+        self.queue_request(Request::Block {
+            request,
+            diagnostic: false,
+        })
+    }
+
+    /// Queues a CE128 diagnostic within the ordinary stream and byte budgets.
+    /// A zero maximum is allowed. Bounded malformed results remain local to
+    /// the request and are delivered with the peer's original response bytes.
+    pub fn request_diagnostic_blocks(&mut self, request: BlockRequest) -> Result<RequestId, Error> {
+        self.queue_request(Request::Block {
+            request,
+            diagnostic: true,
+        })
     }
 
     /// Queues a CE130 proof request. The caller must first retain and authenticate
@@ -422,12 +512,40 @@ impl Connection {
         if request.max_size == 0 {
             return Err(Error::Limit);
         }
-        self.queue_request(Request::State(request))
+        self.queue_request(Request::State {
+            request,
+            diagnostic: false,
+        })
+    }
+
+    /// Queues an exact CE129 diagnostic request. Its maximum size is preserved
+    /// on the wire, including zero, while local frame and allocation limits
+    /// continue to bound the response.
+    pub fn request_diagnostic_state(&mut self, request: StateRequest) -> Result<RequestId, Error> {
+        if request.start > request.end {
+            return Err(Error::InvalidRequest);
+        }
+        if self.limits.max_message_size < 98 {
+            return Err(Error::Limit);
+        }
+        self.queue_request(Request::State {
+            request,
+            diagnostic: true,
+        })
     }
 
     /// Queues a CE153 request sharing the pending-request budget with CE128/129/130.
     pub fn request_warp(&mut self, start_set_id: u32) -> Result<RequestId, Error> {
         self.queue_request(Request::Warp(start_set_id))
+    }
+
+    /// Queues a manual CE130 or CE153 exchange with a one-MiB response cap
+    /// and exact wire capture. All requests share the same stream budget.
+    pub fn request_diagnostic_finality(
+        &mut self,
+        request: FinalityRequest,
+    ) -> Result<RequestId, Error> {
+        self.queue_request(Request::DiagnosticFinality(request))
     }
 
     fn queue_request(&mut self, request: Request) -> Result<RequestId, Error> {
@@ -440,7 +558,11 @@ impl Connection {
             .filter(|(_, s)| {
                 matches!(
                     s,
-                    Stream::Ce128(_) | Stream::Ce129(_) | Stream::Ce130(_) | Stream::Ce153(_)
+                    Stream::Ce128(_)
+                        | Stream::Ce129(_)
+                        | Stream::Ce130(_)
+                        | Stream::Ce153(_)
+                        | Stream::DiagnosticFinality(_)
                 )
             })
             .count();
@@ -509,6 +631,7 @@ impl Connection {
                 Stream::Ce128(c) => c.id == request_id,
                 Stream::Ce130(c) => c.id == request_id,
                 Stream::Ce153(c) => c.id == request_id,
+                Stream::DiagnosticFinality(c) => c.id == request_id,
                 _ => false,
             })
             .ok_or(Error::InvalidState)?;
@@ -535,6 +658,10 @@ impl Connection {
                 request_id: c.id,
                 reason,
             }),
+            Stream::DiagnosticFinality(c) => Some(Event::RequestFailed {
+                request_id: c.id,
+                reason,
+            }),
             Stream::Ce128(c) => Some(Event::RequestFailed {
                 request_id: c.id,
                 reason,
@@ -558,6 +685,21 @@ impl Connection {
         peer_fin: bool,
         output: &mut [u8],
     ) -> Progress {
+        self.read_write_inner(id, input, peer_fin, output, &mut None)
+    }
+
+    /// Drives the same protocol state machine, reporting complete UP0 frames synchronously.
+    pub fn read_write_capturing_up0(
+        &mut self, id: SubstreamId, input: &[u8], peer_fin: bool, output: &mut [u8],
+        mut capture: impl FnMut(Up0Capture<'_>),
+    ) -> Progress {
+        self.read_write_inner(id, input, peer_fin, output, &mut Some(&mut capture))
+    }
+
+    fn read_write_inner(
+        &mut self, id: SubstreamId, input: &[u8], peer_fin: bool, output: &mut [u8],
+        capture: &mut Option<&mut dyn FnMut(Up0Capture<'_>)>,
+    ) -> Progress {
         let mut progress = Progress::default();
         let Some(position) = self.streams.iter().position(|(other, _)| *other == id) else {
             progress.reset = true;
@@ -579,7 +721,7 @@ impl Connection {
                 progress.reset = true;
                 return progress;
             }
-            match up0::Up0::new(&self.handshake, false, self.limits.max_message_size) {
+            match up0::Up0::new(&self.handshake, Some(kind), self.limits.max_message_size) {
                 Ok(up) => {
                     self.streams[position].1 = Stream::Up0(up);
                     self.up = UpState::Active;
@@ -604,8 +746,8 @@ impl Connection {
             }
             Stream::Incoming => Ok(None),
             Stream::Up0(up) => {
-                progress.written = up.writer.write(output);
-                up.read(&mut remaining, peer_fin, &self.params, &self.limits)
+                progress.written = up.write(output, capture);
+                up.read(&mut remaining, peer_fin, &self.params, &self.limits, capture)
             }
             Stream::Ce130(ce) => {
                 progress.written = ce.writer.write(output);
@@ -627,6 +769,16 @@ impl Connection {
                     ce.read(&mut remaining, peer_fin, self.limits.max_warp_message_size)
                 }
             }
+            Stream::DiagnosticFinality(ce) => {
+                progress.written = ce.writer.write(output);
+                if ce.writer.is_empty() && !ce.fin_sent {
+                    ce.fin_sent = true;
+                    progress.finish_write = true;
+                    Ok(None)
+                } else {
+                    ce.read(&mut remaining, peer_fin)
+                }
+            }
             Stream::Ce128(ce) => {
                 progress.written = ce.writer.write(output);
                 if ce.writer.is_empty() && !ce.fin_sent {
@@ -646,15 +798,28 @@ impl Connection {
                     event,
                     Some(
                         Event::BlockResponse { .. }
+                            | Event::DiagnosticBlockResponse { .. }
                             | Event::StateResponse { .. }
+                            | Event::DiagnosticStateResponse { .. }
                             | Event::JustificationResponse { .. }
                             | Event::WarpResponse { .. }
+                            | Event::DiagnosticFinalityResponse { .. }
                             | Event::RequestFailed { .. }
                     )
                 ) {
                     self.streams.remove(position);
                 }
                 progress.event = event;
+            }
+            Err(ProtocolError::MessageTooLarge)
+                if matches!(
+                    &self.streams[position].1,
+                    Stream::Ce128(_) | Stream::DiagnosticFinality(_)
+                ) || matches!(&self.streams[position].1, Stream::Ce129(ce) if ce.diagnostic) =>
+            {
+                // A response can exceed our local byte budget. Drop only its stream.
+                progress.event = self.substream_reset(id, RequestError::ResponseTooLarge);
+                progress.reset = true;
             }
             Err(error) => {
                 progress.event = Some(self.fail(error));

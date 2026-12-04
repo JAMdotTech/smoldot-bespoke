@@ -28,18 +28,83 @@ fn rpc_snapshot_with(
     let root = header_bytes(0);
     let (notifications, new_blocks) = async_channel::bounded(16);
     let (to_background, requests) = async_channel::bounded(16);
-    let sync_service = Arc::new(JamSyncService { to_background });
+    let sync_service = Arc::new(JamSyncService {
+        to_background,
+        announcement_only: false,
+    });
     platform.spawn_task("rpc-snapshot-test".into(), {
         let root = root.clone();
         async move {
             while let Ok(request) = requests.recv().await {
-                assert!(!request.runtime_interest);
-                let _ = request.send_back.send(SubscribeAll {
-                    finalized_block_scale_encoded_header: root.clone(),
-                    finalized_block_runtime: None,
-                    non_finalized_blocks_ancestry_order: blocks.clone(),
-                    new_blocks: new_blocks.clone(),
-                });
+                match request {
+                    ForegroundRequest::Subscribe(request) => {
+                        assert!(!request.runtime_interest);
+                        let _ = request.send_back.send(SubscribeAll {
+                            finalized_block_scale_encoded_header: root.clone(),
+                            finalized_block_runtime: None,
+                            non_finalized_blocks_ancestry_order: blocks.clone(),
+                            new_blocks: new_blocks.clone(),
+                        });
+                    }
+                    ForegroundRequest::StateSnapshot { send_back } => {
+                        let _ = send_back.send(Err(StateSnapshotError::NoPeerAnchor));
+                    }
+                    ForegroundRequest::PeerAttestedStateSnapshot { send_back } => {
+                        let _ = send_back.send(Err(StateSnapshotError::NoPeerTarget));
+                    }
+                    ForegroundRequest::DiagnosticCe128 { request, send_back } => {
+                        // The browser-provided hash must survive the real JSON-RPC
+                        // parser and foreground boundary without substitution.
+                        assert_eq!(request, Ce128Request::new([0x11; 32], None, None).unwrap());
+                        let _ = send_back.send(Err(DiagnosticError::Unavailable));
+                    }
+                    ForegroundRequest::DiagnosticCe129 {
+                        block,
+                        state_key,
+                        send_back,
+                    } => {
+                        // The test exercises an upper-bound fixed C(16) path
+                        // and the unsupported C(0) error with distinct wire hashes.
+                        let error = match state_key {
+                            16 => {
+                                assert_eq!(block, [0x22; 32]);
+                                DiagnosticError::Unavailable
+                            }
+                            0 => {
+                                assert_eq!(block, [0x33; 32]);
+                                DiagnosticError::UnsupportedStateKey
+                            }
+                            _ => panic!("unexpected diagnostic state key: {state_key}"),
+                        };
+                        let _ = send_back.send(Err(error));
+                    }
+                    ForegroundRequest::FinalityDiagnostic { request, send_back } => {
+                        assert_eq!(request, net::FinalityRequest::Warp(u32::MAX));
+                        let _ = send_back.send(Err(DiagnosticError::Unavailable));
+                    }
+                    ForegroundRequest::DiagnosticCe129Range { request, send_back } => {
+                        assert_eq!(request.max_size, u32::MAX);
+                        let reply = Ce129RangeDiagnostic {
+                            peer: Some("192.0.2.1:40000".into()),
+                            elapsed_ms: 17,
+                            request_wire: [vec![129], framed(request.encode().to_vec())].concat(),
+                            response_wire: vec![0; 8],
+                            response: Ok(smoldot::jam::trie::StateResponse { entries: vec![], nodes: vec![] }),
+                            request,
+                        };
+                        let _ = send_back.send(Ok(reply));
+                    }
+                    ForegroundRequest::ServicesCe129 { request, send_back } => {
+                        assert_eq!(request.block, [0x44; 32]);
+                        assert_eq!(request.start, [0x11; 31]);
+                        assert_eq!(request.end, [0xff; 31]);
+                        assert_eq!(request.max_size, 4096);
+                        let _ = send_back.send(Ok(ServicesStateRange {
+                            block: request.block,
+                            entries: vec![(request.start, vec![0x01, 0xaf])],
+                        }));
+                    }
+                }
             }
         }
     });
@@ -82,6 +147,25 @@ async fn rpc_call(
 
 fn rpc_hash(bytes: &[u8]) -> String {
     prefixed(blake2b_256(bytes))
+}
+
+#[test]
+fn rpc_capabilities_reports_local_operations_for_the_selected_mode() {
+    smol::block_on(async {
+        let (frontend, _notifications, _) = rpc_snapshot(Vec::new());
+        let reply = rpc_call(&frontend, "jam_unstable_capabilities", json!([])).await;
+        assert_eq!(reply["result"]["schemaVersion"], 1);
+        assert_eq!(reply["result"]["pinBootnode"], true);
+        assert_eq!(reply["result"]["offlineTransport"], true);
+        assert_eq!(reply["result"]["operations"], json!([
+            { "code": "UP0", "operation": "handshake", "enabled": true },
+            { "code": "UP0", "operation": "receive-announcements", "enabled": true },
+            { "code": "CE128", "operation": "initiate", "enabled": true },
+            { "code": "CE129", "operation": "initiate", "enabled": true },
+            { "code": "CE130", "operation": "initiate", "enabled": false },
+            { "code": "CE153", "operation": "initiate", "enabled": false }
+        ]));
+    });
 }
 
 async fn rpc_follow_snapshot(
@@ -404,6 +488,13 @@ fn jam_rpc_answers_its_methods_and_nothing_else() {
             "jamHead_unstable_header",
             "jamHead_unstable_unfollow",
             "jamHead_unstable_unpin",
+            "jamState_unstable_snapshot",
+            "jamState_unstable_peerAttestedSnapshot",
+            "jamDiagnostics_unstable_ce128",
+            "jamDiagnostics_unstable_ce129",
+            "jamDiagnostics_unstable_ce129Range",
+            "jamDiagnostics_unstable_finalityRequest",
+            "jamServices_unstable_ce129",
             "rpc_methods",
         ]);
         assert_eq!(
@@ -420,6 +511,90 @@ fn jam_rpc_answers_its_methods_and_nothing_else() {
                 result
             );
         }
+        // The mock sync service deliberately has no diagnostic peer response,
+        // but the browser-facing methods are registered, receive exact hashes,
+        // and remain retryable.
+        assert_eq!(
+            rpc_call(&frontend, "jamState_unstable_snapshot", json!([])).await["error"]["code"],
+            -33001
+        );
+        assert_eq!(
+            rpc_call(
+                &frontend,
+                "jamState_unstable_peerAttestedSnapshot",
+                json!([])
+            )
+            .await["error"]["code"],
+            -33004
+        );
+        assert_eq!(
+            rpc_call(
+                &frontend,
+                "jamDiagnostics_unstable_ce128",
+                json!([prefixed([0x11; 32])]),
+            )
+            .await["error"]["code"],
+            -33014
+        );
+        assert_eq!(
+            rpc_call(
+                &frontend,
+                "jamDiagnostics_unstable_ce129",
+                json!([prefixed([0x22; 32]), 16]),
+            )
+            .await["error"]["code"],
+            -33014
+        );
+        assert_eq!(
+            rpc_call(
+                &frontend,
+                "jamDiagnostics_unstable_ce129",
+                json!([prefixed([0x33; 32]), 0]),
+            )
+            .await["error"]["code"],
+            -33012
+        );
+        let block = prefixed([0x44; 32]);
+        let start = prefixed([0x11; 31]);
+        let end = prefixed([0xff; 31]);
+        assert_eq!(rpc_call(&frontend, "jamDiagnostics_unstable_finalityRequest",
+            json!([153, u32::MAX])).await["error"]["code"], -33014);
+        for invalid in [json!([153, -1]), json!([130, "0x12"]), json!([149, 0])] {
+            assert_eq!(rpc_call(&frontend, "jamDiagnostics_unstable_finalityRequest",
+                invalid).await["error"]["code"], -32602);
+        }
+        let response = rpc_call(
+            &frontend, "jamDiagnostics_unstable_ce129Range", json!([block, start, end, u32::MAX]),
+        ).await;
+        let result = &response["result"];
+        assert_eq!(result["blockHash"], block);
+        assert_eq!(result["startKey"], start);
+        assert_eq!(result["endKey"], end);
+        assert_eq!(result["maxResponseBytes"], u32::MAX);
+        assert_eq!(result["entries"], json!([]));
+        assert_eq!(result["proofNodes"], json!([]));
+        assert!(result["decodeError"].is_null());
+        assert_eq!(result["wire"]["request"]["byteLength"], 103);
+        assert_eq!(result["wire"]["response"]["hex"], "0x0000000000000000");
+        assert_eq!(result["wire"]["response"]["frames"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            rpc_call(
+                &frontend,
+                "jamServices_unstable_ce129",
+                json!([block, start, end, 4096]),
+            )
+            .await["result"],
+            json!({ "blockHash": block, "entries": [{"key": start, "value": "0x01af"}] })
+        );
+        assert_eq!(
+            rpc_call(
+                &frontend,
+                "jamServices_unstable_ce129",
+                json!([block, "0x11", end, 4096]),
+            )
+            .await["error"]["code"],
+            -32602
+        );
         // Up to the configured maximum of follows, each answering the group.
         for _ in 0..3 {
             let id = rpc_follow_snapshot(&frontend, &root, &[], &root).await;

@@ -173,6 +173,7 @@ pub(super) fn trust_str(trust: Trust) -> &'static str {
     match trust {
         Trust::Finalized => "finalized",
         Trust::Authenticated => "authenticated",
+        Trust::PeerReported => "peer-reported",
     }
 }
 
@@ -182,6 +183,7 @@ pub(super) fn read_purpose(trust: Trust) -> &'static str {
     match trust {
         Trust::Finalized => "warp-join",
         Trust::Authenticated => "discovery",
+        Trust::PeerReported => "explorer-snapshot",
     }
 }
 

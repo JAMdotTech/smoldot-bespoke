@@ -13,6 +13,8 @@
 //! gives every node and validity period its own pair: the subject and the issuer are both
 //! `CN=<the node's P-256 peer ID text>`, and the serial number is the validity-period index, so
 //! that one browser process can hold several nodes and keep each across certificate rotations.
+//! PolkaJam v0.8.0 used `CN=jam` for both names and serial number zero. Both encodings
+//! commit to the configured peer's public key, alternative name, and validity window.
 
 use alloc::{format, string::String, vec, vec::Vec};
 use p256::elliptic_curve::sec1::ToEncodedPoint as _;
@@ -166,10 +168,27 @@ fn date_time(timestamp: u64) -> time::OffsetDateTime {
 /// Rebuilds PolkaJam's deterministic certificate, including its 64-byte zero signature: subject
 /// and issuer `CN=<peer ID text>`, the period index as serial number.
 pub fn certificate_der(id: &P256PeerId, period: ValidityPeriod) -> Vec<u8> {
+    certificate_der_with_format(id, period, CertificateFormat::PerPeer)
+}
+
+#[derive(Clone, Copy)]
+enum CertificateFormat {
+    PerPeer,
+    PolkaJam080,
+}
+
+fn certificate_der_with_format(
+    id: &P256PeerId,
+    period: ValidityPeriod,
+    format: CertificateFormat,
+) -> Vec<u8> {
     let text = id.to_text();
-    let name = name(text.as_bytes());
+    let (name, serial) = match format {
+        CertificateFormat::PerPeer => (name(text.as_bytes()), period.0),
+        CertificateFormat::PolkaJam080 => (name(b"jam"), 0),
+    };
     let mut tbs = vec![0xa0, 3, 2, 1, 2]; // v3
-    tbs.extend_from_slice(&tlv(2, &serial_integer(period.0)));
+    tbs.extend_from_slice(&tlv(2, &serial_integer(serial)));
     tbs.extend_from_slice(ED25519_ALGORITHM);
     tbs.extend_from_slice(&name); // issuer
     let mut validity = der_time(period.begin());
@@ -203,9 +222,31 @@ pub fn certificate_der(id: &P256PeerId, period: ValidityPeriod) -> Vec<u8> {
 /// At Unix epoch the previous period saturates to zero. Dates beyond year 9999 saturate to
 /// `9999-12-31 23:59:59`; integer arithmetic never wraps.
 pub fn certificate_hashes(p256_id: &P256PeerId, now_unix_secs: u64) -> [[u8; 32]; 3] {
+    period_hashes(p256_id, now_unix_secs, CertificateFormat::PerPeer)
+}
+
+/// The three rotating pins for each supported certificate encoding, all for the same peer key.
+pub(crate) fn compatible_certificate_hashes(id: &P256PeerId, now_unix_secs: u64) -> Vec<[u8; 32]> {
+    let mut hashes = Vec::with_capacity(6);
+    hashes.extend(certificate_hashes(id, now_unix_secs));
+    hashes.extend(period_hashes(
+        id,
+        now_unix_secs,
+        CertificateFormat::PolkaJam080,
+    ));
+    hashes
+}
+
+fn period_hashes(id: &P256PeerId, now_unix_secs: u64, format: CertificateFormat) -> [[u8; 32]; 3] {
     let period = ValidityPeriod::from_unix_secs(now_unix_secs).0;
-    [period.saturating_sub(1), period, period.saturating_add(1)]
-        .map(|period| sha2::Sha256::digest(certificate_der(p256_id, ValidityPeriod(period))).into())
+    [period.saturating_sub(1), period, period.saturating_add(1)].map(|period| {
+        sha2::Sha256::digest(certificate_der_with_format(
+            id,
+            ValidityPeriod(period),
+            format,
+        ))
+        .into()
+    })
 }
 
 /// A distinguished name with one common name, a UTF8String, as rcgen writes it.

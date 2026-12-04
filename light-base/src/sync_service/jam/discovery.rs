@@ -246,6 +246,11 @@ impl Pool {
         self.entries.iter().map(|e| &e.peer)
     }
 
+    /// Keep the sole configured bootnode available for announcements while imports pause.
+    pub(super) fn holds_only_bootnode(&self, slot: usize) -> bool {
+        self.bootnodes == 1 && self.entries[0].held_by == Some(slot)
+    }
+
     pub(super) fn held(&self, slot: usize) -> Option<&Peer> {
         self.entries
             .iter()
@@ -478,6 +483,7 @@ impl State {
                 }
                 Ok(Some(Ok(result))) => Ok(result),
                 Ok(Some(Err(StateReadError::Unavailable))) => Err("Unavailable"),
+                Ok(Some(Err(StateReadError::Malformed))) => Err("Malformed"),
                 Err(_) => Err("Cancelled"),
             };
             let read = self.discovery.read.take()?;

@@ -44,6 +44,22 @@ export {
  * @param options Configuration of the client.
  */
 export function startWithBytecode(options: ClientOptionsWithBytecode): Client {
+    return startBrowser(options, false);
+}
+
+/**
+ * Initializes a local-only client for inspecting its chainspec and RPC capabilities.
+ */
+export function startOfflineWithBytecode(options: ClientOptionsWithBytecode): Client {
+    return startBrowser({
+        ...options,
+        forbidWs: true,
+        forbidWss: true,
+        forbidWebRtc: true,
+    }, true);
+}
+
+function startBrowser(options: ClientOptionsWithBytecode, forbidWebTransport: boolean): Client {
     options.forbidTcp = true;
 
     // Browsers only expose the WebRTC API on `Window`, it doesn't exist in worker global
@@ -66,6 +82,7 @@ export function startWithBytecode(options: ClientOptionsWithBytecode): Client {
     }
 
     return innerStart(options, options.bytecode, {
+        forbidWebTransport,
         performanceNow: () => {
             return performance.now()
         },

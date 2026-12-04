@@ -289,6 +289,27 @@ fn hash_order_and_rotation() {
     assert_eq!(before[1..], after[..2]);
 }
 
+#[test]
+fn polkajam_080_pin_and_rotation() {
+    // Operator-supplied Solonovo identity and DER SHA-256 from its TLS Certificate
+    // message on 2026-11-26. The v0.8.0 leaf was valid 2026-11-22 to 2026-12-04.
+    let id =
+        P256PeerId::from_text("vlheo5cmh5umdb44tlv5dqoduv36ztggqfawmsdirsmt2wzxvikra").unwrap();
+    let expected =
+        hex::decode("262b2f6fb3ba164e05537075bf4d829a3974c7a049ccaedb9d72c2e25982440d").unwrap();
+    let now = 2078 * PERIOD_SECS;
+    let pins = compatible_certificate_hashes(&id, now);
+    assert_eq!(pins.len(), 6);
+    assert_eq!(&pins[..3], &certificate_hashes(&id, now));
+    assert_eq!(pins[4].as_slice(), expected.as_slice());
+    assert!(!pins[..3].contains(&pins[4]));
+    let previous = compatible_certificate_hashes(&id, now - 1);
+    let next = compatible_certificate_hashes(&id, now + PERIOD_SECS);
+    assert_eq!(previous[4..6], pins[3..5]);
+    assert_eq!(next[3..5], pins[4..6]);
+    assert!(!compatible_certificate_hashes(&key(1), now).contains(&pins[4]));
+}
+
 /// PolkaJam's own vector for the current form, `web_transport_cert_vector` in
 /// `crates/node/src/net/cert.rs`: secret key `[1; 32]`, validity period 2072.
 #[test]

@@ -169,6 +169,19 @@ impl VerifiedFinality {
 }
 
 impl Justification {
+    /// Round carried by the unverified wire proof.
+    pub fn round(&self) -> u64 {
+        self.round
+    }
+
+    pub fn precommit_count(&self) -> usize {
+        self.precommits.len()
+    }
+
+    pub fn ancestry_count(&self) -> usize {
+        self.ancestries.len()
+    }
+
     /// Bounds counts before allocation and rejects trailing bytes and noncanonical
     /// natural numbers. Up to two votes per validator allows equivocation evidence;
     /// repeated identities never increase weight during verification.
@@ -282,7 +295,8 @@ impl Justification {
                 .decompress()
                 .is_some_and(|point| !point.is_small_order());
             if !usable_key
-                || !crypto::ed25519_verify(
+                || !crypto::ed25519_verify_for_protocol(
+                    params.protocol_version,
                     &vote.authority,
                     &precommit_payload(&vote.target, self.round, self.set_id),
                     &vote.signature,

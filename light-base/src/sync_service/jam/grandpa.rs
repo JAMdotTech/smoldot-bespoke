@@ -11,14 +11,64 @@ use super::{
     warp::warp_token,
 };
 use crate::{log, platform::PlatformRef};
-use alloc::vec::Vec;
+use alloc::{string::String, vec::Vec};
 use smoldot::jam::{
     finality::{self, Justification},
     net,
     types::{Final, Hash},
 };
 
+fn diagnostic_target(request: &net::FinalityRequest) -> (u8, String) {
+    match request {
+        net::FinalityRequest::Justification(hash) => (130, alloc::format!("{}", Hex(hash))),
+        net::FinalityRequest::Warp(set) => (153, alloc::format!("{set}")),
+    }
+}
+
+fn decode_manual_proofs(
+    request: &net::FinalityRequest, params: &smoldot::jam::params::Params,
+    bytes: &[u8], limits: &finality::WarpLimits,
+) -> Result<Vec<Justification>, String> {
+    match request {
+        net::FinalityRequest::Justification(hash) => {
+            let proof = Justification::decode(params, bytes, limits.proof)
+                .map_err(|error| alloc::format!("{error}"))?;
+            if proof.target().hash != *hash {
+                return Err("justification targets a different header".into());
+            }
+            Ok(alloc::vec![proof])
+        }
+        net::FinalityRequest::Warp(start) => {
+            let fragments = finality::decode_warp_response(params, bytes, limits)
+                .map_err(|error| alloc::format!("{error}"))?;
+            let mut proofs = Vec::with_capacity(fragments.len());
+            for (index, fragment) in fragments.into_iter().enumerate() {
+                let expected = start.checked_add(u32::try_from(index).expect("at most 32 fragments"));
+                let proof = fragment.justification;
+                if expected != Some(proof.set_id()) || fragment.header.hash(params) != proof.target().hash
+                    || fragment.header.slot != proof.target().slot
+                {
+                    return Err("warp fragment header or authority set does not match its justification".into());
+                }
+                proofs.push(proof);
+            }
+            Ok(proofs)
+        }
+    }
+}
+
 impl State {
+    pub(super) fn complete_manual_finality(
+        &mut self,
+        peer: usize,
+        result: Result<super::FinalityDiagnostic, super::DiagnosticError>,
+    ) {
+        if self.manual_finality.as_ref().is_some_and(|pending| pending.owner == Some(peer)) {
+            let pending = self.manual_finality.take().unwrap();
+            let _ = pending.send_back.send(result);
+        }
+    }
+
     pub(super) fn proof_limits(&self) -> finality::Limits {
         let witnesses = (FRAME_BYTES / self.header_bytes).max(1);
         finality::Limits {
@@ -98,6 +148,7 @@ impl State {
         if result.finalized.is_empty() {
             return Ok(());
         }
+        self.header_imports_paused = false;
         // The active set changes only with an epoch mark, and every epoch's
         // first block carries one; comparing epochs also covers skipped ones.
         let after = self.tree.finalized().slot();
@@ -123,6 +174,77 @@ impl State {
 }
 
 impl<P: PlatformRef> Conn<'_, P> {
+    pub(super) async fn request_manual_finality(&mut self) -> Result<(), End> {
+        let mut state = self.state.lock().await;
+        let Some(pending) = state.manual_finality.as_mut() else { return Ok(()) };
+        if pending.owner.is_some() {
+            return Ok(());
+        }
+        if pending.send_back.is_canceled() {
+            state.manual_finality = None;
+            return Ok(());
+        }
+        let request = pending.request.clone();
+        let id = match self.connection.request_diagnostic_finality(request.clone()) {
+            Ok(id) => id,
+            Err(_) => {
+                let pending = state.manual_finality.take().unwrap();
+                let _ = pending.send_back.send(Err(super::DiagnosticError::Unavailable));
+                return Ok(());
+            }
+        };
+        pending.owner = Some(self.peer_index);
+        drop(state);
+        let tag = Tag::new("manual-finality");
+        let (kind, target) = diagnostic_target(&request);
+        event!(self, "jam-finality-diagnostic-queued", slot = self.peer_index, req = tag.req,
+            kind = kind, target = target);
+        self.finality_diagnostic = Some(InFlight::new(id, request, self.platform.now(), tag));
+        self.local_progress = true;
+        Ok(())
+    }
+
+    pub(super) async fn manual_finality_failed(
+        &mut self, id: net::RequestId, reason: net::RequestError,
+    ) -> Result<(), End> {
+        let flight = self.finality_diagnostic.take()
+            .filter(|flight| flight.id == id).ok_or(End::UnexpectedResponse)?;
+        let (kind, target) = diagnostic_target(&flight.expected);
+        request_ended!(self, "jam-finality-diagnostic-ended", flight, "failed",
+            kind = kind, target = target, reason = ?reason);
+        self.state.lock().await.complete_manual_finality(
+            self.peer_index, Err(super::DiagnosticError::FinalityDiagnosticTransport(reason)),
+        );
+        Ok(())
+    }
+
+    pub(super) async fn manual_finality_response(
+        &mut self, id: net::RequestId, payload: Result<Vec<u8>, net::ProtocolError>,
+        request_wire: Vec<u8>, response_wire: Vec<u8>,
+    ) -> Result<(), End> {
+        let flight = self.finality_diagnostic.take()
+            .filter(|flight| flight.id == id).ok_or(End::UnexpectedResponse)?;
+        let elapsed_ms = u64::try_from(super::log::elapsed_ms(self.platform, &flight.queued))
+            .unwrap_or(u64::MAX);
+        let limits = {
+            let state = self.state.lock().await;
+            finality::WarpLimits {
+                max_fragments: 32, max_header_bytes: state.header_bytes, proof: state.proof_limits(),
+            }
+        };
+        let proofs = payload.map_err(|error| alloc::format!("{error:?}"))
+            .and_then(|bytes| decode_manual_proofs(&flight.expected, self.params, &bytes, &limits));
+        let (kind, target) = diagnostic_target(&flight.expected);
+        let outcome = if proofs.is_ok() { "ok" } else { "malformed" };
+        request_ended!(self, "jam-finality-diagnostic-ended", flight, outcome,
+            kind = kind, target = target, bytes = response_wire.len());
+        self.state.lock().await.complete_manual_finality(self.peer_index, Ok(super::FinalityDiagnostic {
+            request: flight.expected, peer: self.peer_address.clone(), elapsed_ms,
+            request_wire, response_wire, proofs,
+        }));
+        Ok(())
+    }
+
     /// Handles a CE 130 response: the justification of the warp join's head,
     /// else of a finality target.
     pub(super) async fn justification_response(

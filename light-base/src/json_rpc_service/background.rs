@@ -1102,6 +1102,14 @@ pub(super) async fn run<TPlat: PlatformRef>(
                     | methods::MethodCall::jamHead_unstable_header { .. }
                     | methods::MethodCall::jamHead_unstable_unpin { .. }
                     | methods::MethodCall::jamHead_unstable_unfollow { .. }
+                    | methods::MethodCall::jam_unstable_capabilities { .. }
+                    | methods::MethodCall::jamState_unstable_snapshot { .. }
+                    | methods::MethodCall::jamState_unstable_peerAttestedSnapshot { .. }
+                    | methods::MethodCall::jamDiagnostics_unstable_ce128 { .. }
+                    | methods::MethodCall::jamDiagnostics_unstable_ce129 { .. }
+                    | methods::MethodCall::jamDiagnostics_unstable_ce129Range { .. }
+                    | methods::MethodCall::jamDiagnostics_unstable_finalityRequest { .. }
+                    | methods::MethodCall::jamServices_unstable_ce129 { .. }
                     | methods::MethodCall::transaction_v1_broadcast { .. }
                     | methods::MethodCall::transaction_v1_stop { .. }
                     | methods::MethodCall::transactionWatch_v1_submitAndWatch { .. }
@@ -3262,7 +3270,15 @@ pub(super) async fn run<TPlat: PlatformRef>(
                     methods::MethodCall::jamHead_unstable_follow { .. }
                     | methods::MethodCall::jamHead_unstable_header { .. }
                     | methods::MethodCall::jamHead_unstable_unpin { .. }
-                    | methods::MethodCall::jamHead_unstable_unfollow { .. } => {
+                    | methods::MethodCall::jamHead_unstable_unfollow { .. }
+                    | methods::MethodCall::jam_unstable_capabilities { .. }
+                    | methods::MethodCall::jamState_unstable_snapshot { .. }
+                    | methods::MethodCall::jamState_unstable_peerAttestedSnapshot { .. }
+                    | methods::MethodCall::jamDiagnostics_unstable_ce128 { .. }
+                    | methods::MethodCall::jamDiagnostics_unstable_ce129 { .. }
+                    | methods::MethodCall::jamDiagnostics_unstable_ce129Range { .. }
+                    | methods::MethodCall::jamDiagnostics_unstable_finalityRequest { .. }
+                    | methods::MethodCall::jamServices_unstable_ce129 { .. } => {
                         let _ = me
                             .responses_tx
                             .send(parse::build_error_response(

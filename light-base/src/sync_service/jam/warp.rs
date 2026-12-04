@@ -263,11 +263,7 @@ impl State {
             self.discovery.due = false;
         }
         if self.reads.owner.is_none()
-            && self
-                .reads
-                .pending
-                .as_ref()
-                .is_some_and(|(_, tx)| tx.is_canceled())
+            && self.reads.pending_canceled()
         {
             self.reads.pending = None;
         }
@@ -315,6 +311,7 @@ impl State {
             .checked_add(1)
             .ok_or(WarpError::ResourceLimit)?;
         self.tree = tree;
+        self.header_imports_paused = false;
         self.authorities = warp.authorities;
         self.warp_revision = revision;
         self.warp_owner = None;
@@ -613,6 +610,9 @@ impl<P: PlatformRef> Conn<'_, P> {
                                         slot = self.peer_index,
                                         purpose = "warp-join"
                                     );
+                                    return Err(End::StateUnavailable);
+                                }
+                                Ok(Some(Err(StateReadError::Malformed))) => {
                                     return Err(End::StateUnavailable);
                                 }
                                 Err(_) => return Err(End::StateCancelled),

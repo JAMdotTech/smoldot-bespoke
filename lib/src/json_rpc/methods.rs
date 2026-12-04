@@ -599,6 +599,55 @@ define_methods! {
     jamHead_unstable_unfollow(
         #[rename = "followSubscription"] follow_subscription: Cow<'a, str>
     ) -> (),
+    /// Describes the local JAM client's installed protocol operations and mode.
+    /// This inventory does not make requests to a peer.
+    jam_unstable_capabilities() -> serde_json::Value,
+    /// Reads the explorer's small, proof-verified JAM static-state snapshot.
+    ///
+    /// This is a JAM-specific, unstable method. It is deliberately separate
+    /// from `state_getStorage`, whose Substrate/SCALE conventions do not apply
+    /// to Gray Paper storage. The result contains only C(6) and C(11), each
+    /// obtained with an individually verified CE 129 response anchored to the
+    /// same authenticated posterior state root.
+    jamState_unstable_snapshot() -> serde_json::Value,
+    /// Reads the explorer's two static entries directly from peer CE129
+    /// responses. The response framing and values are decoded, but neither the
+    /// trie proof nor the peer-supplied target header is verified. Consumers
+    /// must present it as peer-attested, unproven data.
+    jamState_unstable_peerAttestedSnapshot() -> serde_json::Value,
+    /// Runs one bounded CE128 request for a user-supplied block hash. This
+    /// browser-local diagnostic does not import the response into the
+    /// light-client header tree.
+    jamDiagnostics_unstable_ce128(
+        #[rename = "blockHash"] block_hash: HashHexString,
+        direction: Option<u8>,
+        #[rename = "maxBlocks"] max_blocks: Option<u32>
+    ) -> serde_json::Value,
+    /// Runs one bounded CE129 request for a user-supplied block hash and a
+    /// supported Appendix-C static key. `stateKey` is currently restricted to
+    /// C(6) and C(11). The response is structurally decoded but its trie proof
+    /// is not verified.
+    jamDiagnostics_unstable_ce129(
+        #[rename = "blockHash"] block_hash: HashHexString,
+        #[rename = "stateKey"] state_key: u8
+    ) -> serde_json::Value,
+    /// One explicitly requested, read-only CE130 or CE153 evidence capture.
+    jamDiagnostics_unstable_finalityRequest(kind: u8, target: serde_json::Value) -> serde_json::Value,
+    /// Captures one explicitly requested CE129 range exchange on a connected peer.
+    jamDiagnostics_unstable_ce129Range(
+        #[rename = "blockHash"] block_hash: HashHexString,
+        #[rename = "startKey"] start_key: StateKeyHexString,
+        #[rename = "endKey"] end_key: StateKeyHexString,
+        #[rename = "maxSize"] max_size: u32
+    ) -> serde_json::Value,
+    /// Reads a bounded inclusive CE129 state range for the services explorer.
+    /// Response entries are peer-reported and no trie proof is checked.
+    jamServices_unstable_ce129(
+        #[rename = "blockHash"] block_hash: HashHexString,
+        #[rename = "startKey"] start_key: StateKeyHexString,
+        #[rename = "endKey"] end_key: StateKeyHexString,
+        #[rename = "maxSize"] max_size: u32
+    ) -> serde_json::Value,
 }
 
 define_methods! {
@@ -694,6 +743,33 @@ impl<'a> serde::Deserialize<'a> for HashHexString {
         let mut out = [0; 32];
         out.copy_from_slice(&bytes);
         Ok(HashHexString(out))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StateKeyHexString(pub [u8; 31]);
+
+impl serde::Serialize for StateKeyHexString {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&format!("0x{}", hex::encode(self.0)))
+    }
+}
+
+impl<'a> serde::Deserialize<'a> for StateKeyHexString {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'a>,
+    {
+        let string = String::deserialize(deserializer)?;
+        let hexadecimal = string
+            .strip_prefix("0x")
+            .ok_or_else(|| serde::de::Error::custom("state key does not start with 0x"))?;
+        let mut key = [0; 31];
+        hex::decode_to_slice(hexadecimal, &mut key).map_err(serde::de::Error::custom)?;
+        Ok(Self(key))
     }
 }
 

@@ -149,6 +149,8 @@ fn external_full_parameter_1200_blocks_interleave_finality() {
             control.handshake = handshake_frame(final_of(&params, &headers[1199]), vec![]);
         }
         let config = Config {
+            announcement_only: false,
+            capture_up0: false,
             params: params.clone(),
             tree: HeaderTree::new(params.clone(), root, limits).unwrap(),
             peers: vec![],
@@ -312,32 +314,89 @@ fn external_full_unfinalizable_tree_exits_instead_of_deadlocking() {
 }
 
 #[test]
-fn external_oversized_batch_retries_with_persistent_lower_ceiling() {
+fn external_oversized_batch_retries_on_the_same_connection() {
     smol::block_on(async {
         let (platform, config, headers) = synthetic_driver(10, 32);
         let params = config.params.clone();
         let state = driver_state(config);
         platform.0.lock().unwrap().io.reject_batch_above = Some(2);
-        let mut size = FetchSize {
-            count: 8,
-            ceiling: 64,
-        };
+        let mut size = FetchSize::default();
         let mut probe = None;
-        for expected in [4, 2] {
-            let driver = drive_peer(&platform, &params, &state, 0, (&mut size, &mut probe));
-            within(10, "end of the driver on an oversized response", driver).await;
-            assert_eq!(size.count, expected);
-            assert_eq!(state.lock().await.tree.len(), 1);
-        }
         let tip = headers[9].hash(&params);
         let caught_up = yield_until(async || state.lock().await.tree.best().hash() == tip);
         let driver = drive_peer(&platform, &params, &state, 0, (&mut size, &mut probe));
         while_driving(10, "catch-up in resized batches", driver, caught_up).await;
         assert_eq!(size.count, 2);
         let c = platform.0.lock().unwrap();
+        assert_eq!(c.attempts, 1);
         assert_eq!(
             c.requests.iter().map(|r| r.max_blocks).collect::<Vec<_>>(),
-            vec![8, 4, 2, 2, 2, 2, 2]
+            vec![4, 2, 2, 2, 2, 2]
         );
+    });
+}
+
+#[test]
+fn single_oversized_block_keeps_up0_and_bounds_retries() {
+    smol::block_on(async {
+        let (platform, config, headers) = synthetic_driver(4, 32);
+        let params = config.params.clone();
+        let genesis = Final {
+            hash: config.tree.finalized().hash(),
+            slot: config.tree.finalized().slot(),
+        };
+        let state = driver_state(config);
+        platform.0.lock().unwrap().io.reject_batch_above = Some(0);
+        let driver = drive_scripted(&platform, &params, &state, 0, 1);
+        while_driving(10, "UP0 after one oversized block", driver, async {
+            until(|| !logged(&platform, "jam-block-request-ended").is_empty()).await;
+            platform.0.lock().unwrap().io.join_announcement =
+                Some(announcement_frame(&params, headers[0].clone(), genesis));
+            yield_until(async || state.lock().await.tree.best().hash() == headers[0].hash(&params))
+                .await;
+            let c = platform.0.lock().unwrap();
+            assert_eq!(
+                c.requests
+                    .iter()
+                    .filter(|r| r.hash == headers[0].parent)
+                    .count(),
+                1
+            );
+            assert_eq!(c.attempts, 1);
+        })
+        .await;
+    });
+}
+
+#[test]
+fn sole_bootnode_stays_connected_at_full_tree_and_recovers_with_a_proof() {
+    smol::block_on(async {
+        let (platform, config, _) = synthetic_driver(10, 4);
+        let params = config.params.clone();
+        let pool = Pool::new(config.peers.clone(), Vec::new(), 0);
+        let state = driver_state(config);
+        {
+            let mut s = state.lock().await;
+            s.discovery.pool = pool;
+            s.acquire_candidate(0, Duration::ZERO).unwrap();
+        }
+        let proofs = core::mem::take(&mut platform.0.lock().unwrap().io.proofs);
+        let driver = drive_scripted(&platform, &params, &state, 0, 4);
+        while_driving(10, "proof recovery with bounded imports", driver, async {
+            yield_until(async || {
+                let s = state.lock().await;
+                s.tree.len() == s.max_blocks && s.proof_owner.is_none()
+            })
+            .await;
+            smol::Timer::after(Duration::from_millis(150)).await;
+            {
+                let mut c = platform.0.lock().unwrap();
+                c.io.proofs = proofs;
+                c.clock_shift = Duration::from_secs(61);
+            }
+            yield_until(async || state.lock().await.tree.finalized().slot() > 0).await;
+            assert_eq!(platform.0.lock().unwrap().attempts, 1);
+        })
+        .await;
     });
 }

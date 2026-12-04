@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::jam::{
-    crypto::VrfError,
+    crypto::{VrfError, bandersnatch_vrf_verify},
     state::{LightState, StateError, ValidatorPair, fallback_key_sequence},
     test_support::{self, fixture_dir, json_array, json_bytes, json_files, load_json, tiny_params},
     types::{
@@ -16,6 +16,69 @@ use ark_vrf::{
 };
 use rand::{Rng as _, RngCore as _, SeedableRng as _};
 use rstest::{fixture, rstest};
+
+#[test]
+fn gp081_authenticates_captured_dev_genesis_child() {
+    use crate::jam::{chain_spec::JamChainSpec, params::ProtocolVersion, types::Block};
+
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/gp081-dev-genesis-child.json")).unwrap();
+    let spec =
+        JamChainSpec::from_json_bytes(&serde_json::to_vec(&fixture["spec"]).unwrap()).unwrap();
+    let params = spec.params();
+    assert_eq!(params.protocol_version, ProtocolVersion::V081);
+    let genesis_state = LightState::from_anchor(params, spec.genesis_light_state()).unwrap();
+    let genesis = verified_genesis(params, spec.genesis_header().clone(), genesis_state);
+    assert_eq!(
+        hex::encode(genesis.hash()),
+        "ad0137b66da6dd0b13f7a1468fc28dfc4bba96eca9c8aa468752f81f325cb6ce"
+    );
+
+    let response = json_bytes(&fixture["ce128_payload"]);
+    let mut blocks = Block::decode_sequence(params, &response, response.len(), 1).unwrap();
+    assert_eq!(blocks.len(), 1);
+    let block = blocks.pop().unwrap();
+    assert_eq!(block.header.slot, 10_080_975);
+    assert_eq!(block.header.parent, genesis.hash());
+    let verified = verify_header(params, &genesis, block.header.clone(), NOW).unwrap();
+    assert!(verified.epoch_changed());
+    assert_eq!(
+        hex::encode(verified.hash()),
+        "94f8033f49c8fe2be45733735475207da75aee9977dc0d190bab496d6286084d"
+    );
+
+    let mut wrong_profile = params.clone();
+    wrong_profile.protocol_version = ProtocolVersion::V080;
+    assert!(matches!(
+        verify_header(&wrong_profile, &genesis, block.header, NOW),
+        Err(VerifyError::BadSealSignature(_))
+    ));
+}
+
+#[test]
+fn gp081_decodes_captured_dev_block_with_tickets() {
+    use crate::jam::{chain_spec::JamChainSpec, codec::split_extrinsic, types::Block};
+
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/gp081-dev-genesis-child.json")).unwrap();
+    let spec = JamChainSpec::from_json_bytes(&serde_json::to_vec(&fixture["spec"]).unwrap()).unwrap();
+    let response = json_bytes(&fixture["ce128_recent_payload"]);
+    let mut blocks =
+        Block::decode_sequence(spec.params(), &response, response.len(), 1).unwrap();
+    assert_eq!(blocks.len(), 1);
+    let block = blocks.pop().unwrap();
+    assert_eq!(block.header.slot, 10_081_397);
+    assert_eq!(
+        hex::encode(block.header.hash(spec.params())),
+        "3165f61fa5d87c1c070a9df93bf17951f048f856c0c3b340f7d88aa00e3de6ac"
+    );
+    let [tickets, preimages, guarantees, assurances, disputes] =
+        split_extrinsic(spec.params(), &block.body).unwrap();
+    assert_eq!(tickets[0], 3);
+    assert_eq!(tickets.len(), 1 + 3 * 785);
+    assert_eq!([preimages, guarantees, assurances], [&[0][..]; 3]);
+    assert_eq!(disputes, &[0; 3]);
+}
 
 /// 2033-05-18: after every synthetic and captured slot.
 const NOW: u64 = 2_000_000_000;

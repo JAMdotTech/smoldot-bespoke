@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later WITH Classpath-exception-2.0
 
-//! Authenticated-header verification for JAM (Gray Paper 0.8.0).
+//! Authenticated-header verification for JAM (Gray Paper 0.8.0 and 0.8.1).
 //!
 //! A header is *authenticated* when it extends a verified parent, its slot is
 //! plausible, its author is a validator of the epoch and holds the sealing key or
@@ -12,7 +12,7 @@
 //! validator and ticket contents beyond their shape are not checked.
 
 use super::{
-    crypto::{VrfError, bandersnatch_vrf_verify, blake2b_256},
+    crypto::{VrfError, bandersnatch_vrf_verify_for_protocol, blake2b_256},
     params::Params,
     state::{LightState, SealingEntry, StateError, epoch_len, has_len},
     types::{Hash, Header},
@@ -289,13 +289,22 @@ pub fn verify_header(
         .ok_or(VerifyError::InvalidParentState(StateError::SealingLength))?;
     let eta3 = &state.entropy()[3];
     let mut encoded = header.encode_unsigned(params);
+    let verify_vrf = |context: &[u8], aux: &[u8], signature: &[u8; 96]| {
+        bandersnatch_vrf_verify_for_protocol(
+            params.protocol_version,
+            &author,
+            context,
+            aux,
+            signature,
+        )
+    };
     let (seal_output, sealed_with_ticket) = match entry {
         SealingEntry::Ticket(ticket) => {
             let mut context = [0; 15 + 32 + 1];
             context[..15].copy_from_slice(b"jam_ticket_seal");
             context[15..47].copy_from_slice(eta3);
             context[47] = ticket.attempt;
-            let output = bandersnatch_vrf_verify(&author, &context, &encoded, &header.seal)
+            let output = verify_vrf(&context, &encoded, &header.seal)
                 .map_err(VerifyError::BadSealSignature)?;
             if output.0 != ticket.id {
                 return Err(VerifyError::SealTicketMismatch);
@@ -309,7 +318,7 @@ pub fn verify_header(
             let mut context = [0; 17 + 32];
             context[..17].copy_from_slice(b"jam_fallback_seal");
             context[17..].copy_from_slice(eta3);
-            let output = bandersnatch_vrf_verify(&author, &context, &encoded, &header.seal)
+            let output = verify_vrf(&context, &encoded, &header.seal)
                 .map_err(VerifyError::BadSealSignature)?;
             (output, false)
         }
@@ -318,7 +327,7 @@ pub fn verify_header(
     let mut context = [0; 11 + 32];
     context[..11].copy_from_slice(b"jam_entropy");
     context[11..].copy_from_slice(&seal_output.0);
-    let entropy_output = bandersnatch_vrf_verify(&author, &context, &[], &header.entropy_source)
+    let entropy_output = verify_vrf(&context, &[], &header.entropy_source)
         .map_err(VerifyError::BadEntropySignature)?;
     state.accumulate_entropy(&entropy_output.0);
     state.set_slot(header.slot);

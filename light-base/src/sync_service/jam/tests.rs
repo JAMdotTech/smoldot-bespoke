@@ -103,7 +103,7 @@ async fn drive<P: PlatformRef>(
         platform,
         log_name,
         params,
-        peer_index,
+        (peer_index, None),
         state,
         transport,
         (fetch_size, root_probe),
@@ -143,6 +143,8 @@ fn root_config() -> Config {
         0,
     );
     Config {
+        announcement_only: false,
+        capture_up0: false,
         tree: HeaderTree::new(
             params.clone(),
             verified_genesis(&params, header, state),
@@ -171,11 +173,20 @@ fn root_config() -> Config {
 /// The driver state for `config`, as [`run`] builds it.
 fn state(config: Config) -> State {
     State {
+        announcement_only: config.announcement_only,
+        capture_up0: config.capture_up0,
         reads: StateReads::default(),
         tree: config.tree,
+        peer_state_anchor: None,
+        peer_served_state_anchor: None,
+        peer_attested_target: None,
+        peer_availability_target: None,
+        diagnostic_ce128: None,
+        manual_finality: None,
         params: config.params,
         subscribers: Vec::new(),
         stopped: false,
+        header_imports_paused: false,
         header_bytes: config.header_bytes,
         authorities: config.authorities,
         max_blocks: config.max_blocks,

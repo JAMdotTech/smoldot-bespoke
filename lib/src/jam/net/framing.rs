@@ -18,6 +18,28 @@ impl Reader {
         input: &mut &[u8],
         max: usize,
     ) -> Result<Option<Vec<u8>>, ProtocolError> {
+        self.read_inner(input, max, false)
+    }
+
+    /// Reads one length-prefixed message while retaining its four-byte prefix.
+    ///
+    /// Diagnostics use this to expose a completed frame
+    /// exactly as it was received. Other callers only need the payload and use
+    /// [`Self::read`] instead.
+    pub(super) fn read_framed(
+        &mut self,
+        input: &mut &[u8],
+        max: usize,
+    ) -> Result<Option<Vec<u8>>, ProtocolError> {
+        self.read_inner(input, max, true)
+    }
+
+    fn read_inner(
+        &mut self,
+        input: &mut &[u8],
+        max: usize,
+        framed: bool,
+    ) -> Result<Option<Vec<u8>>, ProtocolError> {
         while self.prefix_len < 4 {
             let Some((&byte, rest)) = input.split_first() else {
                 return Ok(None);
@@ -47,10 +69,50 @@ impl Reader {
         if self.payload.len() != length {
             return Ok(None);
         }
+        if framed {
+            return self.take_framed().map(Some);
+        }
         self.prefix_len = 0;
         self.length = None;
         Ok(Some(core::mem::take(&mut self.payload)))
     }
+
+    /// Takes the exact prefix and payload read so far, including a partial
+    /// frame when FIN arrived before the declared payload length.
+    pub(super) fn take_framed(&mut self) -> Result<Vec<u8>, ProtocolError> {
+        let mut bytes = core::mem::take(&mut self.payload);
+        let payload_len = bytes.len();
+        let prefix_len = self.prefix_len;
+        bytes
+            .try_reserve_exact(prefix_len)
+            .map_err(|_| ProtocolError::AllocationFailed)?;
+        bytes.resize(payload_len + prefix_len, 0);
+        bytes.copy_within(0..payload_len, prefix_len);
+        bytes[..prefix_len].copy_from_slice(&self.prefix[..prefix_len]);
+        self.prefix_len = 0;
+        self.length = None;
+        Ok(bytes)
+    }
+}
+
+/// Retains malformed trailing bytes while respecting the original frame's
+/// memory budget, including its length prefix.
+pub(super) fn append_trailing(
+    frame: &mut Vec<u8>,
+    input: &mut &[u8],
+    max_payload: usize,
+) -> Result<(), ProtocolError> {
+    let remaining = max_payload
+        .checked_add(4)
+        .and_then(|wire_limit| wire_limit.checked_sub(frame.len()))
+        .filter(|remaining| *remaining >= input.len())
+        .ok_or(ProtocolError::MessageTooLarge)?;
+    frame
+        .try_reserve_exact(remaining)
+        .map_err(|_| ProtocolError::AllocationFailed)?;
+    frame.extend_from_slice(input);
+    *input = &[];
+    Ok(())
 }
 
 #[derive(Default)]
@@ -80,10 +142,18 @@ impl Writer {
     }
 
     pub(super) fn write(&mut self, output: &mut [u8]) -> usize {
+        self.write_observed(output, |_| {})
+    }
+
+    /// Exposes the original frame after its last byte has been written.
+    pub(super) fn write_observed(&mut self, output: &mut [u8], completed: impl FnOnce(&[u8])) -> usize {
         let count = output.len().min(self.bytes.len() - self.position);
         output[..count].copy_from_slice(&self.bytes[self.position..self.position + count]);
         self.position += count;
         if self.position == self.bytes.len() {
+            if count != 0 {
+                completed(&self.bytes);
+            }
             self.bytes = Vec::new();
             self.position = 0;
         }
@@ -92,5 +162,15 @@ impl Writer {
 
     pub(super) fn is_empty(&self) -> bool {
         self.bytes.is_empty()
+    }
+
+    /// Copies the exact bytes remaining in this writer before it is sent.
+    pub(super) fn snapshot(&self) -> Result<Vec<u8>, ProtocolError> {
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(self.bytes.len())
+            .map_err(|_| ProtocolError::AllocationFailed)?;
+        bytes.extend_from_slice(&self.bytes);
+        Ok(bytes)
     }
 }

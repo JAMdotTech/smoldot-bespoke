@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later WITH Classpath-exception-2.0
 
-//! Gray Paper 0.8.0 appendix C serialization and JAMNP-S message payloads.
+//! Gray Paper 0.8 appendix C serialization and JAMNP-S message payloads.
 //!
 //! Decoders consume the entire input, reject non-canonical discriminators, and
 //! check lengths against both the chain parameters and the available bytes before
@@ -11,7 +11,7 @@
 //! prefixes, bounded by `max_validators`. Consensus validates the actual set sizes.
 
 use super::{
-    params::Params,
+    params::{Params, ProtocolVersion},
     types::{
         Announcement, Block, BlockRequest, Direction, Entropy, EpochMark, Final, GenesisLightState,
         Handshake, Hash, Header, SafroleState, SealingSequence, Ticket, ValidatorKey,
@@ -27,6 +27,8 @@ pub enum DecodeError {
     NonCanonicalNatural,
     InvalidDiscriminant(u8),
     LengthLimit,
+    /// A CE128 diagnostic frame has more bytes after the requested block limit.
+    BlockCountLimit,
     AllocationFailed,
     InvalidParameters,
     MissingStateItem(u8),
@@ -625,6 +627,28 @@ impl BlockRequest {
 /// returns the number of bytes consumed. Counts are checked before iteration
 /// and every advance is bounded by the input.
 pub(crate) fn skip_extrinsic(params: &Params, bytes: &[u8]) -> Result<usize, DecodeError> {
+    Ok(extrinsic_group_ends(params, bytes)?[4])
+}
+
+/// Splits an exact block body into its encoded tickets, preimages, guarantees,
+/// assurances, and disputes. Each slice includes its original count prefixes.
+pub fn split_extrinsic<'a>(
+    params: &Params,
+    body: &'a [u8],
+) -> Result<[&'a [u8]; 5], DecodeError> {
+    let ends = extrinsic_group_ends(params, body)?;
+    if ends[4] != body.len() {
+        return Err(DecodeError::TrailingBytes);
+    }
+    let mut start = 0;
+    Ok(ends.map(|end| {
+        let group = &body[start..end];
+        start = end;
+        group
+    }))
+}
+
+fn extrinsic_group_ends(params: &Params, bytes: &[u8]) -> Result<[usize; 5], DecodeError> {
     let mut input = Decoder::new(bytes);
     fn fixed(input: &mut Decoder<'_>, max: usize, width: usize) -> Result<(), DecodeError> {
         let count = input.length(max)?;
@@ -644,11 +668,21 @@ pub(crate) fn skip_extrinsic(params: &Params, bytes: &[u8]) -> Result<usize, Dec
     }
     let validators = usize::from(params.max_validators);
     fixed(&mut input, usize::from(params.max_tickets_per_ext), 785)?;
-    let preimages = input.length(input.bytes.len() / 5)?;
+    let tickets_end = bytes.len() - input.bytes.len();
+    let mut max_preimages = input.bytes.len() / 5;
+    let mut remaining_preimage_bytes = input.bytes.len();
+    if params.protocol_version == ProtocolVersion::V081 {
+        max_preimages = max_preimages.min(256);
+        remaining_preimage_bytes = remaining_preimage_bytes.min(1 << 25);
+    }
+    let preimages = input.length(max_preimages)?;
     for _ in 0..preimages {
         input.take(4)?;
-        blob(&mut input)?;
+        let len = input.length(input.bytes.len().min(remaining_preimage_bytes))?;
+        input.take(len)?;
+        remaining_preimage_bytes -= len;
     }
+    let preimages_end = bytes.len() - input.bytes.len();
     let guarantees = input.length(usize::from(params.core_count))?;
     for _ in 0..guarantees {
         // Availability specification (including GP 0.8's erasure shards),
@@ -675,11 +709,17 @@ pub(crate) fn skip_extrinsic(params: &Params, bytes: &[u8]) -> Result<usize, Dec
         input.take(4)?; // guarantee slot
         fixed(&mut input, 3, 2 + 64)?; // three guarantors per core
     }
+    let guarantees_end = bytes.len() - input.bytes.len();
+    let anchor_bytes = match params.protocol_version {
+        ProtocolVersion::V080 => 32,
+        ProtocolVersion::V081 => 0,
+    };
     fixed(
         &mut input,
         validators,
-        32 + usize::from(params.core_count).div_ceil(8) + 2 + 64,
+        anchor_bytes + usize::from(params.core_count).div_ceil(8) + 2 + 64,
     )?;
+    let assurances_end = bytes.len() - input.bytes.len();
     // Disputes is a tuple of three separately counted lists. The Gray Paper sets
     // no cap on verdicts, so only the input length bounds the outer list.
     let verdicts = input.length(input.bytes.len() / 37)?;
@@ -699,7 +739,13 @@ pub(crate) fn skip_extrinsic(params: &Params, bytes: &[u8]) -> Result<usize, Dec
         boolean(&mut input)?;
         input.take(32 + 64)?;
     }
-    Ok(bytes.len() - input.bytes.len())
+    Ok([
+        tickets_end,
+        preimages_end,
+        guarantees_end,
+        assurances_end,
+        bytes.len() - input.bytes.len(),
+    ])
 }
 
 impl Block {
@@ -714,12 +760,28 @@ impl Block {
         max_body_bytes: usize,
         max_blocks: usize,
     ) -> Result<Vec<Self>, DecodeError> {
+        Self::decode_sequence_with_count_error(
+            params,
+            bytes,
+            max_body_bytes,
+            max_blocks,
+            DecodeError::LengthLimit,
+        )
+    }
+
+    pub(crate) fn decode_sequence_with_count_error(
+        params: &Params,
+        bytes: &[u8],
+        max_body_bytes: usize,
+        max_blocks: usize,
+        count_error: DecodeError,
+    ) -> Result<Vec<Self>, DecodeError> {
         let mut input = Decoder::new(bytes);
         let mut blocks = Vec::new();
         let mut body_budget = max_body_bytes;
         while !input.bytes.is_empty() {
             if blocks.len() >= max_blocks {
-                return Err(DecodeError::LengthLimit);
+                return Err(count_error);
             }
             let header = read_header(params, &mut input)?;
             let len = skip_extrinsic(params, input.bytes)?;
@@ -2041,10 +2103,49 @@ mod tests {
     }
 
     #[test]
+    fn gp081_extrinsic_has_no_assurance_anchor() {
+        let gp080 = tiny_params();
+        let mut gp081 = gp080.clone();
+        gp081.protocol_version = ProtocolVersion::V081;
+        let body = all_components();
+        let [tickets, preimages, guarantees, assurances, disputes] =
+            split_extrinsic(&gp080, &body).unwrap();
+        let without_anchor = [&assurances[..1], &assurances[33..]].concat();
+        let encoded = [tickets, preimages, guarantees, &without_anchor, disputes].concat();
+        assert_eq!(
+            split_extrinsic(&gp081, &encoded).unwrap(),
+            [tickets, preimages, guarantees, &without_anchor, disputes]
+        );
+        assert!(split_extrinsic(&gp080, &encoded).is_err());
+        assert!(split_extrinsic(&gp081, &body).is_err());
+    }
+
+    #[test]
+    fn gp081_rejects_more_than_256_preimages() {
+        let gp080 = tiny_params();
+        let mut gp081 = gp080.clone();
+        gp081.protocol_version = ProtocolVersion::V081;
+        let mut body = vec![0];
+        body.extend(encode_natural(257));
+        body.extend([0; 257 * 5 + 5]);
+        assert!(split_extrinsic(&gp080, &body).is_ok());
+        assert_eq!(
+            split_extrinsic(&gp081, &body),
+            Err(DecodeError::LengthLimit)
+        );
+    }
+
+    #[test]
     fn every_extrinsic_component_delimits_and_truncations_reject() {
         let p = tiny_params();
         let body = all_components();
         assert_eq!(skip_extrinsic(&p, &body), Ok(body.len()));
+        let groups = split_extrinsic(&p, &body).unwrap();
+        assert_eq!(groups.map(<[u8]>::len), [786, 9, 800, 100, 364]);
+        assert_eq!(groups.concat(), body);
+        let mut trailing = body.clone();
+        trailing.push(0);
+        assert_eq!(split_extrinsic(&p, &trailing), Err(DecodeError::TrailingBytes));
         assert_prefixes_rejected(&body, |b| skip_extrinsic(&p, b));
         let first = Block {
             header: header(),
