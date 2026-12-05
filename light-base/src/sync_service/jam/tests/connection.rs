@@ -391,6 +391,77 @@ fn offline_passive_chain_answers_finality_placeholders_without_dialing() {
 }
 
 #[test]
+fn public_request_exchanges_preserve_messages_and_stream_outcomes() {
+    smol::block_on(async {
+        let (platform, raw, _, _) = fixture_setup();
+        let mut spec: Value = serde_json::from_str(&raw).unwrap();
+        spec["announcement_only"] = json!(true);
+        let preimage = vec![0xab, 0xcd];
+        let hash = blake2b_256(&preimage);
+        let announce = [&42u32.to_le_bytes()[..], &hash, &2u32.to_le_bytes()].concat();
+        platform.0.lock().unwrap().io.exchange_responses.extend([
+            Ok(Vec::new()),
+            Ok(framed(preimage.clone())),
+            Ok(vec![10, 0, 0, 0, 0xff]),
+            Err(Reset(Some(6), "unavailable")),
+        ]);
+        let mut client = RpcClient::new(&platform, &spec.to_string());
+        let invalid = client
+            .call("jam_unstable_requestCe143", json!([["0x12"]]))
+            .await;
+        assert_eq!(invalid["error"]["code"], -32602);
+        // Larger than the ordinary JAM RPC limit. The bounded bulk route
+        // must reach protocol validation without opening a stream.
+        let large_invalid_key = prefixed(vec![1; 40 * 1024]);
+        let invalid = client.call("jam_unstable_requestCe143", json!([[large_invalid_key]])).await;
+        assert_eq!(invalid["error"]["code"], -32602);
+        assert!(platform.0.lock().unwrap().io.exchange_requests.is_empty());
+        let ack = client
+            .call(
+                "jam_unstable_requestCe142",
+                json!({"messages":[prefixed(&announce)]}),
+            )
+            .await;
+        assert_eq!(
+            ack["result"],
+            json!({
+                "origin":"peer","requestedKind":142,"wireKind":142,"messages":[]
+            }),
+            "{ack}"
+        );
+        let read = client
+            .call("jam_unstable_requestCe143", json!([[prefixed(hash)]]))
+            .await;
+        assert_eq!(
+            read["result"],
+            json!({
+                "origin":"peer","requestedKind":143,"wireKind":143,"messages":[prefixed(preimage)]
+            }),
+            "{read}"
+        );
+        for reason in ["InvalidResponse", "NoData"] {
+            let failure = client
+                .call("jam_unstable_requestCe143", json!([[prefixed(hash)]]))
+                .await;
+            assert_eq!(failure["error"]["code"], -33024, "{failure}");
+            assert!(
+                failure["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(reason),
+                "{failure}"
+            );
+        }
+        let send = [vec![142], framed(announce)].concat();
+        let read = [vec![143], framed(hash.to_vec())].concat();
+        assert_eq!(
+            platform.0.lock().unwrap().io.exchange_requests,
+            [send, read.clone(), read.clone(), read]
+        );
+    })
+}
+
+#[test]
 fn public_requests_project_exact_block_and_state_payloads_through_rpc() {
     smol::block_on(async {
         let (platform, raw, hash, header) = fixture_setup();

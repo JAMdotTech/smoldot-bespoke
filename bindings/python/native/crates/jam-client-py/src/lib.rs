@@ -23,7 +23,7 @@ use pyo3::{
     create_exception,
     exceptions::{PyConnectionError, PyException, PyRuntimeError, PyTimeoutError, PyValueError},
     prelude::*,
-    types::PyBytes,
+    types::{PyBytes, PySequence},
 };
 use tokio::runtime::Runtime;
 use tokio_util::sync::CancellationToken;
@@ -945,6 +945,39 @@ impl Ce128Client {
                 .collect(),
             empty_reason,
         ))
+    }
+
+    fn _request_exchange(
+        &self,
+        py: Python<'_>,
+        kind: u8,
+        messages: &Bound<'_, PySequence>,
+    ) -> PyResult<Vec<Py<PyBytes>>> {
+        let limits = self.config.exchange_limits();
+        let count = messages.len()?;
+        if count > limits.max_messages {
+            return Err(PyValueError::new_err("too many JAMNP messages"));
+        }
+        let mut remaining = limits.max_bytes;
+        let mut owned = Vec::with_capacity(count);
+        for i in 0..count {
+            let item = messages.get_item(i)?;
+            let bytes = item.downcast::<PyBytes>()?.as_bytes();
+            remaining = remaining
+                .checked_sub(bytes.len())
+                .ok_or_else(|| PyValueError::new_err("JAMNP request exceeds the byte limit"))?;
+            owned.push(bytes.to_vec());
+        }
+        let request = PeerRequest::outbound(&self.config, kind, owned).map_err(py_error)?;
+        let PeerResponse::Exchange(reply) = self.exchange(py, request)? else {
+            return Err(PyRuntimeError::new_err(
+                "expected a JAMNP exchange response",
+            ));
+        };
+        Ok(reply
+            .iter()
+            .map(|message| PyBytes::new(py, message).unbind())
+            .collect())
     }
 
     fn _request_state(

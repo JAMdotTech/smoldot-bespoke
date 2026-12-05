@@ -108,7 +108,7 @@ class Ce128ClientTerminationTest(unittest.TestCase):
     def test_placeholders_work_without_a_client(self) -> None:
         self.assertEqual(request_capabilities(), {
             128: "peer", 129: "peer", 130: "placeholder",
-            153: "placeholder", 154: "derived-from-ce128",
+            **dict.fromkeys(range(131, 153), "peer"), 153: "placeholder", 154: "derived-from-ce128",
         })
         for function, value, kind in ((request_ce130, bytes(32), 130),
                                       (Ce128Client.request_ce153, 0, 153),

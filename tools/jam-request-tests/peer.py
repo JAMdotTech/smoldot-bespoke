@@ -126,10 +126,12 @@ class Transport(QuicConnectionProtocol):
             # Record a CE opening even when its initiator never finishes sending a request.
             self.peer.started.append(data[0])
             self.peer.publish()
-        buf.extend(data)
-        if len(buf) > 1024:
+        # Permit only enough input for the scripted CE or the small UP0 handshake.
+        max_request = max(1024, len(self.peer.pending[0].wire) if self.peer.pending else 0)
+        if len(buf) + len(data) > max_request:
             self.fail(stream, "oversized fixture request")
             return
+        buf.extend(data)
         if not fin and (len(buf) < 5 or buf[0] != 0 or len(buf) != 5 + int.from_bytes(buf[1:5], "little")):
             return
         del self.buffers[stream]

@@ -39,6 +39,26 @@ class PlaceholderResult(NamedTuple):
     payload: bytes
 
 
+class ExchangeResult(NamedTuple):
+    """Original peer messages in wire order. An empty tuple means the peer sent only FIN."""
+    requested_kind: int
+    wire_kind: int
+    origin: Literal["peer"]
+    messages: tuple[bytes, ...]
+
+
+def _exchange_method(kind: int, operation: str):
+    def request(self, messages: list[bytes] | tuple[bytes, ...]) -> ExchangeResult:
+        if not isinstance(messages, (tuple, list)):
+            raise TypeError("messages must be a list or tuple of bytes")
+        return ExchangeResult(kind, kind, "peer", tuple(self._request_exchange(kind, messages)))
+
+    request.__name__ = f"request_ce{kind}"
+    request.__qualname__ = f"Ce128Client.{request.__name__}"
+    request.__doc__ = f"{operation}. Supply the ordered, deframed JAMNP message bodies."
+    return request
+
+
 def _uint(value: int, maximum: int, name: str) -> int:
     if not isinstance(value, int) or isinstance(value, bool):
         raise TypeError(f"{name} must be an integer")
@@ -65,7 +85,7 @@ def request_ce153(set_id: int) -> PlaceholderResult:
 def request_capabilities() -> dict[int, str]:
     """Map each exact request to the source of its result, without I/O."""
     return {128: "peer", 129: "peer", 130: "placeholder",
-            153: "placeholder", 154: "derived-from-ce128"}
+            **dict.fromkeys(range(131, 153), "peer"), 153: "placeholder", 154: "derived-from-ce128"}
 
 
 class Ce128Client(_native.Ce128Client):
@@ -75,6 +95,28 @@ class Ce128Client(_native.Ce128Client):
     request_ce130 = staticmethod(request_ce130)
     request_ce153 = staticmethod(request_ce153)
     request_capabilities = staticmethod(request_capabilities)
+    request_ce131 = _exchange_method(131, "Send a Safrole ticket to a proxy")
+    request_ce132 = _exchange_method(132, "Forward a Safrole ticket to a validator")
+    request_ce133 = _exchange_method(133, "Submit a work package")
+    request_ce134 = _exchange_method(134, "Share a work package with a guarantor")
+    request_ce135 = _exchange_method(135, "Distribute a guaranteed work report")
+    request_ce136 = _exchange_method(136, "Request a work report")
+    request_ce137 = _exchange_method(137, "Request bundle and segment shards")
+    request_ce138 = _exchange_method(138, "Request an audit shard")
+    request_ce139 = _exchange_method(139, "Request segment shards")
+    request_ce140 = _exchange_method(140, "Request segment shards with justifications")
+    request_ce141 = _exchange_method(141, "Distribute an assurance")
+    request_ce142 = _exchange_method(142, "Announce a preimage")
+    request_ce143 = _exchange_method(143, "Request a preimage")
+    request_ce144 = _exchange_method(144, "Announce audit intents")
+    request_ce145 = _exchange_method(145, "Publish judgments")
+    request_ce146 = _exchange_method(146, "Submit a work-package bundle")
+    request_ce147 = _exchange_method(147, "Request a work-package bundle")
+    request_ce148 = _exchange_method(148, "Request exported segments and import proofs")
+    request_ce149 = _exchange_method(149, "Send a GRANDPA vote")
+    request_ce150 = _exchange_method(150, "Send a GRANDPA commit")
+    request_ce151 = _exchange_method(151, "Announce GRANDPA state")
+    request_ce152 = _exchange_method(152, "Request GRANDPA catch-up")
 
     def request_ce128(self, block_hash: bytes, direction: int, max_blocks: int) -> Ce128Result:
         """Return full original blocks from one directional CE128 stream."""

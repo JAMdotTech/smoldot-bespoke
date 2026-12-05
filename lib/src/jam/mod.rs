@@ -1,6 +1,7 @@
 pub mod chain_spec;
 pub mod codec;
 pub mod crypto;
+pub mod exchange;
 pub mod finality;
 pub mod metadata;
 pub mod net;

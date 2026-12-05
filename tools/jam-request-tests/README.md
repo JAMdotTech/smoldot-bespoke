@@ -18,12 +18,19 @@ use a loopback peer with ephemeral credentials. Python uses Ed25519 QUIC,
 Chromium uses HTTP/3 WebTransport with the fork's P-256 certificate format.
 Each host is checked independently against the same vectors.
 
-The peer records the full stream kind, four-byte length and request payload.
-Each positive request must match an exact frame on one stream. Each malformed
+The peer records the stream kind and every length-prefixed request message.
+Each positive request must match the complete expected stream through FIN. Each malformed
 argument and each placeholder must leave the CE transcript unchanged. Fragmented
 responses, malformed payloads, unexpected FIN, explicit reset and timeout use
 the same connection code as successful reads. Browser tests select a single
 passive peer and also start a separate offline client for placeholder checks.
+
+CE131–152 exercise every public method on both protocol profiles. The peer
+checks the exact bytes supplied by the caller, including empty messages, multiple
+work-package frames, one CE140 proof message per shard, and a GRANDPA round
+above the JavaScript safe-integer range. CE143 returns a preimage larger than
+one MiB and the harness checks its length and SHA-256 digest. The fixture
+uses synthetic package blobs and signatures on loopback.
 The wheel test also exercises the existing proof-verified method with a captured
 posterior root and a deliberately incorrect root.
 

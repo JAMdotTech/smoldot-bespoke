@@ -242,6 +242,9 @@ struct State {
     /// from sync and state-availability requests so its outcome can be shown
     /// to the browser without changing the header tree.
     diagnostic_ce128: Option<PendingCe128Diagnostic>,
+    /// Once a handshaken connection claims an exchange, it owns the reply.
+    /// Requests are never replayed on another peer after a disconnect.
+    exchange: Option<PendingExchange>,
     manual_finality: Option<PendingFinalityDiagnostic>,
     params: Params,
     subscribers: Vec<async_channel::Sender<Notification>>,
@@ -311,6 +314,22 @@ struct PendingFinalityDiagnostic {
     request: net::FinalityRequest,
     owner: Option<usize>,
     send_back: futures_channel::oneshot::Sender<Result<FinalityDiagnostic, DiagnosticError>>,
+}
+
+pub(crate) enum ExchangeRpcError {
+    Invalid(smoldot::jam::exchange::ExchangeError),
+    Busy,
+    Unavailable,
+    Transport(net::RequestError),
+}
+
+type ExchangeResult = Result<Vec<Vec<u8>>, ExchangeRpcError>;
+type ExchangeReply = futures_channel::oneshot::Sender<ExchangeResult>;
+
+struct PendingExchange {
+    kind: u8,
+    messages: Vec<Vec<u8>>,
+    send_back: ExchangeReply,
 }
 
 pub(crate) struct FinalityDiagnostic {
@@ -763,6 +782,7 @@ pub(crate) enum StateSnapshotError {
 }
 
 enum ForegroundRequest {
+    Exchange(PendingExchange),
     Subscribe(SubscribeRequest),
     StateSnapshot {
         send_back: futures_channel::oneshot::Sender<Result<StateSnapshot, StateSnapshotError>>,
@@ -796,6 +816,19 @@ enum ForegroundRequest {
 }
 
 impl JamSyncService {
+    pub(crate) async fn exchange(&self, kind: u8, messages: Vec<Vec<u8>>) -> ExchangeResult {
+        let (send_back, rx) = futures_channel::oneshot::channel();
+        self.to_background
+            .send(ForegroundRequest::Exchange(PendingExchange {
+                kind,
+                messages,
+                send_back,
+            }))
+            .await
+            .map_err(|_| ExchangeRpcError::Unavailable)?;
+        rx.await.unwrap_or(Err(ExchangeRpcError::Unavailable))
+    }
+
     /// Spawns the driver of the chain `config` describes.
     pub(crate) fn new<P: PlatformRef>(platform: P, log_name: String, config: Config) -> Self {
         let (to_background, from_foreground) = async_channel::bounded(16);
@@ -1287,6 +1320,7 @@ async fn run<P: PlatformRef>(
         peer_attested_target: None,
         peer_availability_target: None,
         diagnostic_ce128: None,
+        exchange: None,
         manual_finality: None,
         params: config.params.clone(),
         subscribers: Vec::new(),
@@ -1307,6 +1341,74 @@ async fn run<P: PlatformRef>(
     let foreground = async {
         while let Ok(request) = rx.recv().await {
             match request {
+                ForegroundRequest::Exchange(PendingExchange {
+                    kind,
+                    messages,
+                    mut send_back,
+                }) => {
+                    use smoldot::jam::exchange::{
+                        ExchangeKind, ExchangeLimits, MAX_EXCHANGE_MESSAGES, validate_request,
+                    };
+                    let mut state = state.lock().await;
+                    let checked = ExchangeKind::new(kind).and_then(|kind| {
+                        validate_request(
+                            &state.params,
+                            kind,
+                            &messages,
+                            ExchangeLimits {
+                                max_bytes: smoldot::jam::exchange::MAX_EXCHANGE_BYTES,
+                                max_messages: MAX_EXCHANGE_MESSAGES,
+                            },
+                        )
+                    });
+                    if let Err(reason) = checked {
+                        let _ = send_back.send(Err(ExchangeRpcError::Invalid(reason)));
+                        continue;
+                    }
+                    if state.peer_count == 0 || state.stopped {
+                        let _ = send_back.send(Err(ExchangeRpcError::Unavailable));
+                        continue;
+                    }
+                    if state
+                        .exchange
+                        .as_ref()
+                        .is_some_and(|p| !p.send_back.is_canceled())
+                    {
+                        let _ = send_back.send(Err(ExchangeRpcError::Busy));
+                        continue;
+                    }
+                    let (reply, result) = futures_channel::oneshot::channel();
+                    state.exchange = Some(PendingExchange {
+                        kind,
+                        messages,
+                        send_back: reply,
+                    });
+                    drop(state);
+                    let timeout = platform.sleep(TIMEOUT);
+                    platform.spawn_task("jam-exchange-result".into(), async move {
+                        let outcome = future::or(
+                            async {
+                                Some(result.await.unwrap_or(Err(ExchangeRpcError::Unavailable)))
+                            },
+                            future::or(
+                                async {
+                                    timeout.await;
+                                    Some(Err(ExchangeRpcError::Transport(
+                                        net::RequestError::Timeout,
+                                    )))
+                                },
+                                async {
+                                    send_back.cancellation().await;
+                                    None
+                                },
+                            ),
+                        )
+                        .await;
+                        if let Some(outcome) = outcome {
+                            let _ = send_back.send(outcome);
+                        }
+                    });
+                }
                 ForegroundRequest::Subscribe(request) => {
                     let snapshot = state
                         .lock()

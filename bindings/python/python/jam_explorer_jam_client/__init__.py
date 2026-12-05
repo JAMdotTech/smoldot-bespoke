@@ -60,6 +60,7 @@ from .requests import (
     Ce128Result,
     Ce129Result,
     Ce154Result,
+    ExchangeResult,
     PlaceholderResult,
     request_capabilities,
     request_ce130,
@@ -67,6 +68,6 @@ from .requests import (
 )
 
 __all__ += (
-    "Ce128Result", "Ce129Result", "Ce154Result", "PlaceholderResult",
+    "Ce128Result", "Ce129Result", "Ce154Result", "ExchangeResult", "PlaceholderResult",
     "request_capabilities", "request_ce130", "request_ce153",
 )

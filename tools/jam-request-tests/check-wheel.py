@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import hashlib
 from importlib.machinery import EXTENSION_SUFFIXES
 from pathlib import Path
 import sys
@@ -37,7 +38,15 @@ def json_bytes(value):
 def check_result(result, case):
     expected = case.result
     fields = dict(origin=result.origin, requestedKind=result.requested_kind,
-                  wireKind=result.wire_kind, payload=json_bytes(result.payload))
+                  wireKind=result.wire_kind)
+    if 131 <= case.kind <= 152:
+        if "messageChecks" in expected:
+            fields["messageChecks"] = [[len(message), hashlib.sha256(message).hexdigest()] for message in result.messages]
+        else:
+            fields["messages"] = json_bytes(result.messages)
+        assert fields == expected, f"{case.name}: wrong peer exchange or message boundaries"
+        return
+    fields["payload"] = json_bytes(result.payload)
     if case.kind in (128, 154):
         field = "blocks" if case.kind == 128 else "headers"
         fields[field] = json_bytes(getattr(result, field))
@@ -55,7 +64,10 @@ def check_result(result, case):
 
 def run_case(owner, case):
     operation = getattr(owner, f"request_ce{case.kind}")
-    args = [bytes.fromhex(x[2:]) if isinstance(x, str) else x for x in case.args]
+    if 131 <= case.kind <= 152:
+        args = [[bytes.fromhex(x[2:]) for x in case.args[0]]]
+    else:
+        args = [bytes.fromhex(x[2:]) if isinstance(x, str) else x for x in case.args]
     try:
         result = operation(*args)
     except (ValueError, TypeError, OverflowError, TimeoutError, api.Ce128UnavailableError, api.Ce128FramingError):
@@ -98,6 +110,7 @@ async def check(version):
         if case.kind in (130, 153):
             run_case(api.Ce128Client, case)
     assert api.request_capabilities() == {
+        **dict.fromkeys(range(131, 153), "peer"),
         128: "peer", 129: "peer", 130: "placeholder", 153: "placeholder", 154: "derived-from-ce128",
     }
 
@@ -106,7 +119,7 @@ async def check(version):
                              peer_public_key=peer.key.public_key().public_bytes_raw(),
                              local_finalized_hash=peer.genesis, local_finalized_slot=0,
                              protocol_parameters=bytes.fromhex(peer.spec["protocol_parameters"]),
-                             protocol_version=version, request_timeout_ms=3000)
+                             protocol_version=version, request_timeout_ms=3000, max_response_bytes=2 * 1024 * 1024)
     try:
         for case in peer.cases:
             before, opened, handshakes = len(peer.records), len(peer.started), peer.handshakes

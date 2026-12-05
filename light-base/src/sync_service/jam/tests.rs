@@ -182,6 +182,7 @@ fn state(config: Config) -> State {
         peer_attested_target: None,
         peer_availability_target: None,
         diagnostic_ce128: None,
+        exchange: None,
         manual_finality: None,
         params: config.params,
         subscribers: Vec::new(),
@@ -243,6 +244,8 @@ struct Control {
 
 #[derive(Default)]
 struct IoState {
+    exchange_requests: Vec<Vec<u8>>,
+    exchange_responses: VecDeque<Result<Vec<u8>, Reset>>,
     state_responses: VecDeque<Result<Vec<u8>, Reset>>,
     state_requests: Vec<Vec<u8>>,
     params: Option<Params>,
@@ -659,6 +662,12 @@ impl PlatformRef for FakePlatform {
                 128 => c.blocks(BlockRequest::decode(&stream.outgoing[5..]).unwrap())?,
                 129 => c.state(stream.outgoing[5..].to_vec())?,
                 130 => c.proof(stream.outgoing[5..37].try_into().unwrap())?,
+                131..=152 => {
+                    c.io.exchange_requests.push(stream.outgoing.clone());
+                    c.io.exchange_responses
+                        .pop_front()
+                        .expect("unscripted JAM exchange")?
+                }
                 153 => c.warp(u32::from_le_bytes(
                     stream.outgoing[5..9].try_into().unwrap(),
                 ))?,

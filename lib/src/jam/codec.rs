@@ -647,16 +647,6 @@ pub fn split_extrinsic<'a>(params: &Params, body: &'a [u8]) -> Result<[&'a [u8];
 
 fn extrinsic_group_ends(params: &Params, bytes: &[u8]) -> Result<[usize; 5], DecodeError> {
     let mut input = Decoder::new(bytes);
-    fn fixed(input: &mut Decoder<'_>, max: usize, width: usize) -> Result<(), DecodeError> {
-        let count = input.length(max)?;
-        input.take(count.checked_mul(width).ok_or(DecodeError::LengthLimit)?)?;
-        Ok(())
-    }
-    fn blob(input: &mut Decoder<'_>) -> Result<(), DecodeError> {
-        let len = input.length(input.bytes.len())?;
-        input.take(len)?;
-        Ok(())
-    }
     fn boolean(input: &mut Decoder<'_>) -> Result<(), DecodeError> {
         match input.byte()? {
             0 | 1 => Ok(()),
@@ -682,27 +672,7 @@ fn extrinsic_group_ends(params: &Params, bytes: &[u8]) -> Result<[usize; 5], Dec
     let preimages_end = bytes.len() - input.bytes.len();
     let guarantees = input.length(usize::from(params.core_count))?;
     for _ in 0..guarantees {
-        // Availability specification (including GP 0.8's erasure shards),
-        // followed by refinement context's five hashes and two fixed slots.
-        input.take(104 + 168)?;
-        fixed(&mut input, usize::from(params.max_dependencies), 32)?;
-        input.natural()?; // core index
-        input.take(32)?; // authorizer
-        input.natural()?; // authorization gas
-        blob(&mut input)?; // authorization output
-        fixed(&mut input, usize::from(params.max_dependencies), 64)?;
-        let results = input.length(usize::from(params.max_work_items))?;
-        for _ in 0..results {
-            input.take(4 + 32 + 32 + 8)?;
-            match input.byte()? {
-                0 => blob(&mut input)?,
-                1..=6 => {}
-                tag => return Err(DecodeError::InvalidDiscriminant(tag)),
-            }
-            for _ in 0..5 {
-                input.natural()?;
-            }
-        }
+        skip_work_report(params, &mut input)?;
         input.take(4)?; // guarantee slot
         fixed(&mut input, 3, 2 + 64)?; // three guarantors per core
     }
@@ -743,6 +713,46 @@ fn extrinsic_group_ends(params: &Params, bytes: &[u8]) -> Result<[usize; 5], Dec
         assurances_end,
         bytes.len() - input.bytes.len(),
     ])
+}
+
+pub(super) fn fixed(input: &mut Decoder<'_>, max: usize, width: usize) -> Result<(), DecodeError> {
+    let count = input.length(max)?;
+    input.take(count.checked_mul(width).ok_or(DecodeError::LengthLimit)?)?;
+    Ok(())
+}
+
+fn blob(input: &mut Decoder<'_>) -> Result<(), DecodeError> {
+    let len = input.length(input.bytes.len())?;
+    input.take(len)?;
+    Ok(())
+}
+
+/// Consumes one GP work-report, shared by block extrinsics and CE135/136.
+pub(super) fn skip_work_report(
+    params: &Params,
+    input: &mut Decoder<'_>,
+) -> Result<(), DecodeError> {
+    // Availability specification and refinement context's five hashes and two slots.
+    input.take(104 + 168)?;
+    fixed(input, usize::from(params.max_dependencies), 32)?;
+    input.natural()?; // core index
+    input.take(32)?; // authorizer
+    input.natural()?; // authorization gas
+    blob(input)?; // authorization output
+    fixed(input, usize::from(params.max_dependencies), 64)?;
+    let results = input.length(usize::from(params.max_work_items))?;
+    for _ in 0..results {
+        input.take(4 + 32 + 32 + 8)?;
+        match input.byte()? {
+            0 => blob(input)?,
+            1..=6 => {}
+            tag => return Err(DecodeError::InvalidDiscriminant(tag)),
+        }
+        for _ in 0..5 {
+            input.natural()?;
+        }
+    }
+    Ok(())
 }
 
 /// One structurally delimited CE128 block header retained exactly as it

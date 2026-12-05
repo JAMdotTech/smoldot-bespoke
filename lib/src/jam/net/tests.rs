@@ -10,6 +10,221 @@ use crate::jam::types::{
 use alloc::vec;
 use rstest::rstest;
 
+fn sent_exchange(c: &mut Connection, kind: u8, messages: Vec<Vec<u8>>) -> RequestId {
+    let mut expected = vec![kind];
+    for msg in &messages {
+        expected.extend(frame(msg));
+    }
+    let id = c.request_exchange(kind, messages).unwrap();
+    let reservation = SubstreamKind::Exchange {
+        request_id: id,
+        kind,
+    };
+    assert_eq!(c.desired_outgoing_substreams(), Some(reservation));
+    c.substream_opened(2, reservation).unwrap();
+    assert_eq!(drain(c, 2, 1), (expected, true));
+    id
+}
+
+#[test]
+fn exchange_ack_requires_clean_fin_without_a_message() {
+    let mut c = connected();
+    let request_id = sent_exchange(&mut c, 142, vec![vec![0; 40]]);
+    assert!(c.read_write(2, &[], false, &mut []).event.is_none());
+    assert_eq!(
+        c.read_write(2, &[], true, &mut []).event,
+        Some(Event::ExchangeResponse {
+            request_id,
+            kind: 142,
+            messages: vec![]
+        })
+    );
+
+    let request_id = sent_exchange(&mut c, 142, vec![vec![0; 40]]);
+    let extra = c.read_write(2, &frame(&[]), true, &mut []);
+    assert!(extra.reset);
+    assert_eq!(
+        extra.event,
+        Some(Event::RequestFailed {
+            request_id,
+            reason: RequestError::InvalidResponse
+        })
+    );
+    assert_eq!(c.streams.len(), 1);
+}
+
+#[test]
+fn exchange_all_frames_then_fin_even_when_fragmented() {
+    let shard = vec![0x31; 32];
+    let proof = [vec![0], vec![0xa1; 32]].concat();
+    let wire = [frame(&shard), frame(&proof)].concat();
+    for width in [1, 3, 5, wire.len()] {
+        let mut c = connected();
+        let request_id = sent_exchange(&mut c, 138, vec![vec![0; 34]]);
+        assert!(feed(&mut c, 2, &wire, width).is_empty());
+        assert_eq!(
+            c.read_write(2, &[], true, &mut []).event,
+            Some(Event::ExchangeResponse {
+                request_id,
+                kind: 138,
+                messages: vec![shard.clone(), proof.clone()]
+            })
+        );
+    }
+}
+
+#[test]
+fn exchange_does_not_send_or_accept_a_malformed_response_as_success() {
+    let mut c = connected();
+    for kind in [130, 153] {
+        assert_eq!(
+            c.request_exchange(kind, vec![vec![]]),
+            Err(Error::InvalidRequest)
+        );
+    }
+    assert_eq!(
+        c.request_exchange(143, vec![vec![0; 31]]),
+        Err(Error::InvalidRequest)
+    );
+    assert!(c.desired_outgoing_substreams().is_none());
+    for (wire, fin, reason) in [
+        (vec![8, 0, 0], true, RequestError::InvalidResponse),
+        (frame(&[0x01]), true, RequestError::InvalidResponse),
+        (
+            [frame(&[0x01]), vec![1, 0, 0, 0]].concat(),
+            true,
+            RequestError::InvalidResponse,
+        ),
+        // Frame #1 exactly fills the budget: reject #2 on its prefix.
+        (
+            [frame(&vec![0; limits().max_message_size]), vec![1, 0, 0, 0]].concat(),
+            false,
+            RequestError::ResponseTooLarge,
+        ),
+    ] {
+        let request_id = sent_exchange(&mut c, 138, vec![vec![0; 34]]);
+        let reply = c.read_write(2, &wire, fin, &mut []);
+        assert!(reply.reset);
+        assert_eq!(
+            reply.event,
+            Some(Event::RequestFailed { request_id, reason })
+        );
+        assert_eq!(c.streams.len(), 1);
+    }
+}
+
+#[test]
+fn exchange_reservations_cancellation_and_reset_are_isolated() {
+    let mut c = connected();
+    let id = c.request_exchange(151, vec![vec![0; 16]]).unwrap();
+    let reservation = c.desired_outgoing_substreams().unwrap();
+    assert_eq!(
+        c.substream_opened(
+            2,
+            SubstreamKind::Exchange {
+                request_id: id,
+                kind: 152
+            }
+        ),
+        Err(Error::InvalidState)
+    );
+    assert_eq!(
+        c.outgoing_open_failed(reservation).unwrap(),
+        Event::RequestFailed {
+            request_id: id,
+            reason: RequestError::OpenFailed
+        }
+    );
+    let id = sent_exchange(&mut c, 151, vec![vec![0; 16]]);
+    let id2 = c.request_blocks(request()).unwrap();
+    assert_eq!(
+        c.request_exchange(151, vec![vec![0; 16]]),
+        Err(Error::Limit)
+    );
+    assert_eq!(
+        c.cancel_request(id, RequestError::Timeout),
+        Ok((
+            Some(2),
+            Event::RequestFailed {
+                request_id: id,
+                reason: RequestError::Timeout
+            }
+        ))
+    );
+    c.cancel_request(id2, RequestError::Cancelled).unwrap();
+    let id = sent_exchange(&mut c, 151, vec![vec![0; 16]]);
+    assert_eq!(
+        c.substream_reset(2, RequestError::NoData),
+        Some(Event::RequestFailed {
+            request_id: id,
+            reason: RequestError::NoData
+        })
+    );
+    assert_eq!(c.streams.len(), 1);
+}
+
+#[test]
+fn exchange_writer_preserves_order_and_zero_length_frames_under_backpressure() {
+    let mut writer = framing::Writer::messages(146, &[vec![0xa1], vec![], vec![0xb2]], 2).unwrap();
+    let mut got = Vec::new();
+    let mut out = [0; 1];
+    while writer.write(&mut out) == 1 {
+        got.extend(out);
+    }
+    assert_eq!(
+        got,
+        [vec![146], frame(&[0xa1]), frame(&[]), frame(&[0xb2])].concat()
+    );
+    assert!(matches!(
+        framing::Writer::messages(146, &[vec![0; 2], vec![0; 2]], 3),
+        Err(ProtocolError::MessageTooLarge)
+    ));
+}
+
+#[test]
+fn exchange_explicit_budget_accepts_large_preimage_and_is_scoped_to_one_request() {
+    let payload = vec![0x7e; 1024 * 1024 + 17];
+    let hash = crate::jam::codec::header_hash(&payload).to_vec();
+    let mut c = connected();
+    assert_eq!(
+        c.request_exchange_with_byte_limit(
+            143,
+            vec![hash.clone()],
+            crate::jam::exchange::MAX_EXCHANGE_BYTES + 1
+        ),
+        Err(Error::Limit)
+    );
+    let id = c
+        .request_exchange_with_byte_limit(143, vec![hash.clone()], payload.len())
+        .unwrap();
+    let kind = c.desired_outgoing_substreams().unwrap();
+    c.substream_opened(2, kind).unwrap();
+    assert_eq!(
+        drain(&mut c, 2, 64),
+        ([vec![143], frame(&hash)].concat(), true)
+    );
+    let wire = frame(&payload);
+    assert!(feed(&mut c, 2, &wire, 4093).is_empty());
+    assert_eq!(
+        c.read_write(2, &[], true, &mut []).event,
+        Some(Event::ExchangeResponse {
+            request_id: id,
+            kind: 143,
+            messages: vec![payload]
+        })
+    );
+    let next = sent_exchange(&mut c, 143, vec![hash]);
+    let reply = c.read_write(2, &wire[..4], false, &mut []);
+    assert!(reply.reset);
+    assert_eq!(
+        reply.event,
+        Some(Event::RequestFailed {
+            request_id: next,
+            reason: RequestError::ResponseTooLarge
+        })
+    );
+}
+
 fn sent_finality_diagnostic(c: &mut Connection, request: FinalityRequest) -> (RequestId, Vec<u8>) {
     let wire = match &request {
         FinalityRequest::Justification(hash) => Req::Justification(*hash).wire(),

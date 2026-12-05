@@ -44,7 +44,19 @@ async function exerciseCase(call, item) {
     return;
   }
   if (response.error) fail(item.name + ': ' + JSON.stringify(response.error));
-  assertEqual(response.result, item.expected, item.name);
+  if (item.expected.messageChecks) {
+    const messageChecks = [];
+    for (const hex of response.result.messages) {
+      if (!/^0x[0-9a-f]*$/i.test(hex) || hex.length % 2 !== 0) fail(item.name + ': invalid message bytes');
+      const bytes = new Uint8Array((hex.length - 2) / 2);
+      for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(hex.slice(2 + 2 * i, 4 + 2 * i), 16);
+      const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+      messageChecks.push([bytes.length, Array.from(digest, b => b.toString(16).padStart(2, '0')).join('')]);
+    }
+    assertEqual({ ...response.result, messageChecks }, item.expected, item.name);
+  } else {
+    assertEqual(response.result, item.expected, item.name);
+  }
   if (item.expected.origin === 'placeholder' && response.result.peerId != null) {
     fail(item.name + ': fabricated peer identity');
   }
@@ -70,14 +82,15 @@ async function run(fixture, version) {
     const call = rpcCaller(offlineChain);
     const capabilities = await call('jam_unstable_capabilities', []);
     if (capabilities.error) fail('Capability discovery: ' + JSON.stringify(capabilities.error));
-    for (const kind of [128, 129, 130, 153, 154]) {
+    for (let kind = 128; kind <= 154; kind++) {
       const expected = fixture.cases.find(c => c.kind === kind && c.expected !== null).expected;
       const method = 'jam_unstable_requestCe' + kind;
       const capability = capabilities.result.publicRequests.find(item => item.method === method);
       assertEqual(capability, { method, requestedKind: kind, origin: expected.origin, wireKind: expected.wireKind },
         'Capability ' + method);
     }
-    for (const item of fixture.cases.filter(c => [130, 153].includes(c.kind))) await exerciseCase(call, item);
+    for (const item of fixture.cases.filter(c => [130, 153].includes(c.kind) ||
+      (c.kind >= 131 && c.kind <= 152 && c.wire === null))) await exerciseCase(call, item);
     const journal = await fetchJson('/journal');
     assertEqual(journal, { handshakes: 0, started: [], records: [], errors: [] }, 'offline wire transcript');
   } finally {

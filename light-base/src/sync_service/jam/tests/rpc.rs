@@ -37,6 +37,7 @@ fn rpc_snapshot_with(
         async move {
             while let Ok(request) = requests.recv().await {
                 match request {
+                    ForegroundRequest::Exchange(_) => panic!("unscripted exchange in RPC fixture"),
                     ForegroundRequest::Subscribe(request) => {
                         assert!(!request.runtime_interest);
                         let _ = request.send_back.send(SubscribeAll {
@@ -164,7 +165,7 @@ fn rpc_capabilities_reports_local_operations_for_the_selected_mode() {
         assert_eq!(reply["result"]["offlineTransport"], true);
         assert_eq!(
             reply["result"]["publicRequests"].as_array().unwrap().len(),
-            5
+            27
         );
         assert_eq!(
             reply["result"]["publicRequests"][4],
@@ -174,7 +175,7 @@ fn rpc_capabilities_reports_local_operations_for_the_selected_mode() {
             })
         );
         assert_eq!(
-            reply["result"]["operations"],
+            reply["result"]["operations"].as_array().unwrap()[..6],
             json!([
                 { "code": "UP0", "operation": "handshake", "enabled": true },
                 { "code": "UP0", "operation": "receive-announcements", "enabled": true },
@@ -183,7 +184,21 @@ fn rpc_capabilities_reports_local_operations_for_the_selected_mode() {
                 { "code": "CE130", "operation": "initiate", "enabled": false },
                 { "code": "CE153", "operation": "initiate", "enabled": false }
             ])
+            .as_array()
+            .unwrap()[..]
         );
+        let operations = reply["result"]["operations"].as_array().unwrap();
+        let requests = reply["result"]["publicRequests"].as_array().unwrap();
+        for id in 131..=152 {
+            let kind = smoldot::jam::exchange::ExchangeKind::new(id).unwrap();
+            assert!(requests.contains(&json!({
+                "method":alloc::format!("jam_unstable_requestCe{id}"),
+                "requestedKind":id, "wireKind":id, "origin":"peer", "proposal":kind.is_proposal()
+            })));
+            assert!(operations.contains(&json!({
+                "code":alloc::format!("CE{id}"), "operation":"initiate", "enabled":true
+            })));
+        }
     });
 }
 
@@ -554,6 +569,28 @@ fn jam_rpc_answers_its_methods_and_nothing_else() {
             "jam_unstable_requestCe128",
             "jam_unstable_requestCe129",
             "jam_unstable_requestCe130",
+            "jam_unstable_requestCe131",
+            "jam_unstable_requestCe132",
+            "jam_unstable_requestCe133",
+            "jam_unstable_requestCe134",
+            "jam_unstable_requestCe135",
+            "jam_unstable_requestCe136",
+            "jam_unstable_requestCe137",
+            "jam_unstable_requestCe138",
+            "jam_unstable_requestCe139",
+            "jam_unstable_requestCe140",
+            "jam_unstable_requestCe141",
+            "jam_unstable_requestCe142",
+            "jam_unstable_requestCe143",
+            "jam_unstable_requestCe144",
+            "jam_unstable_requestCe145",
+            "jam_unstable_requestCe146",
+            "jam_unstable_requestCe147",
+            "jam_unstable_requestCe148",
+            "jam_unstable_requestCe149",
+            "jam_unstable_requestCe150",
+            "jam_unstable_requestCe151",
+            "jam_unstable_requestCe152",
             "jam_unstable_requestCe153",
             "jam_unstable_requestCe154",
             "jamState_unstable_snapshot",

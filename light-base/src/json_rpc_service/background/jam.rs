@@ -23,6 +23,7 @@ use alloc::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     string::{String, ToString as _},
+    sync::Arc,
     vec,
     vec::Vec,
 };
@@ -37,7 +38,7 @@ const JAM_PIN_BYTES: usize = 4 * 1024 * 1024;
 const JAM_PIN_COUNT: usize = 512;
 
 /// The methods a JAM chain answers, as `rpc_methods` lists them.
-const METHODS: [&str; 21] = [
+const METHODS: &[&str] = &[
     "chainSpec_v1_chainName",
     "chainSpec_v1_genesisHash",
     "chainSpec_v1_properties",
@@ -49,6 +50,28 @@ const METHODS: [&str; 21] = [
     "jam_unstable_requestCe128",
     "jam_unstable_requestCe129",
     "jam_unstable_requestCe130",
+    "jam_unstable_requestCe131",
+    "jam_unstable_requestCe132",
+    "jam_unstable_requestCe133",
+    "jam_unstable_requestCe134",
+    "jam_unstable_requestCe135",
+    "jam_unstable_requestCe136",
+    "jam_unstable_requestCe137",
+    "jam_unstable_requestCe138",
+    "jam_unstable_requestCe139",
+    "jam_unstable_requestCe140",
+    "jam_unstable_requestCe141",
+    "jam_unstable_requestCe142",
+    "jam_unstable_requestCe143",
+    "jam_unstable_requestCe144",
+    "jam_unstable_requestCe145",
+    "jam_unstable_requestCe146",
+    "jam_unstable_requestCe147",
+    "jam_unstable_requestCe148",
+    "jam_unstable_requestCe149",
+    "jam_unstable_requestCe150",
+    "jam_unstable_requestCe151",
+    "jam_unstable_requestCe152",
     "jam_unstable_requestCe153",
     "jam_unstable_requestCe154",
     "jamState_unstable_snapshot",
@@ -64,7 +87,7 @@ const METHODS: [&str; 21] = [
 fn capabilities_json(announcement_only: bool) -> serde_json::Value {
     // Schema 1 lists the installed operations. Missing entries are unavailable.
     // The finality exchange RPC is gated to passive mode by the sync service.
-    let operations = [
+    let mut operations = Vec::from([
         ("UP0", "handshake", true),
         ("UP0", "receive-announcements", true),
         ("CE128", "initiate", true),
@@ -74,19 +97,30 @@ fn capabilities_json(announcement_only: bool) -> serde_json::Value {
     ]
     .map(|(code, operation, enabled)| {
         serde_json::json!({ "code": code, "operation": operation, "enabled": enabled })
-    });
+    }));
+    let mut public = vec![
+        serde_json::json!({"method":"jam_unstable_requestCe128", "requestedKind":128, "wireKind":128, "origin":"peer"}),
+        serde_json::json!({"method":"jam_unstable_requestCe129", "requestedKind":129, "wireKind":129, "origin":"peer"}),
+        serde_json::json!({"method":"jam_unstable_requestCe130", "requestedKind":130, "wireKind":null, "origin":"placeholder"}),
+        serde_json::json!({"method":"jam_unstable_requestCe153", "requestedKind":153, "wireKind":null, "origin":"placeholder"}),
+        serde_json::json!({"method":"jam_unstable_requestCe154", "requestedKind":154, "wireKind":128, "origin":"derived-from-ce128"}),
+    ];
+    for id in 131..=152 {
+        let kind = smoldot::jam::exchange::ExchangeKind::new(id).expect("assigned exchange kind");
+        operations.push(serde_json::json!({
+            "code": alloc::format!("CE{id}"), "operation":"initiate", "enabled":true
+        }));
+        public.push(serde_json::json!({
+            "method":alloc::format!("jam_unstable_requestCe{id}"),
+            "requestedKind":id, "wireKind":id, "origin":"peer", "proposal":kind.is_proposal()
+        }));
+    }
     serde_json::json!({
         "schemaVersion": 1,
         "pinBootnode": true,
         "offlineTransport": true,
         "operations": operations,
-        "publicRequests": [
-            {"method":"jam_unstable_requestCe128", "requestedKind":128, "wireKind":128, "origin":"peer"},
-            {"method":"jam_unstable_requestCe129", "requestedKind":129, "wireKind":129, "origin":"peer"},
-            {"method":"jam_unstable_requestCe130", "requestedKind":130, "wireKind":null, "origin":"placeholder"},
-            {"method":"jam_unstable_requestCe153", "requestedKind":153, "wireKind":null, "origin":"placeholder"},
-            {"method":"jam_unstable_requestCe154", "requestedKind":154, "wireKind":128, "origin":"derived-from-ce128"}
-        ]
+        "publicRequests": public
     })
 }
 
@@ -103,6 +137,96 @@ fn placeholder_json(kind: u8) -> serde_json::Value {
         "origin": "placeholder", "requestedKind": kind, "wireKind": null,
         "payload": alloc::format!("0x{}", hex::encode_upper(smoldot::jam::requests::PLACEHOLDER)),
     })
+}
+
+fn take_exchange(method: &mut methods::MethodCall<'_>) -> Option<(u8, Vec<Vec<u8>>)> {
+    use methods::MethodCall::*;
+    let (kind, messages) = match method {
+        jam_unstable_requestCe131 { messages } => (131, messages),
+        jam_unstable_requestCe132 { messages } => (132, messages),
+        jam_unstable_requestCe133 { messages } => (133, messages),
+        jam_unstable_requestCe134 { messages } => (134, messages),
+        jam_unstable_requestCe135 { messages } => (135, messages),
+        jam_unstable_requestCe136 { messages } => (136, messages),
+        jam_unstable_requestCe137 { messages } => (137, messages),
+        jam_unstable_requestCe138 { messages } => (138, messages),
+        jam_unstable_requestCe139 { messages } => (139, messages),
+        jam_unstable_requestCe140 { messages } => (140, messages),
+        jam_unstable_requestCe141 { messages } => (141, messages),
+        jam_unstable_requestCe142 { messages } => (142, messages),
+        jam_unstable_requestCe143 { messages } => (143, messages),
+        jam_unstable_requestCe144 { messages } => (144, messages),
+        jam_unstable_requestCe145 { messages } => (145, messages),
+        jam_unstable_requestCe146 { messages } => (146, messages),
+        jam_unstable_requestCe147 { messages } => (147, messages),
+        jam_unstable_requestCe148 { messages } => (148, messages),
+        jam_unstable_requestCe149 { messages } => (149, messages),
+        jam_unstable_requestCe150 { messages } => (150, messages),
+        jam_unstable_requestCe151 { messages } => (151, messages),
+        jam_unstable_requestCe152 { messages } => (152, messages),
+        _ => return None,
+    };
+    let messages = core::mem::take(&mut messages.0)
+        .into_iter()
+        .map(|message| message.0)
+        .collect();
+    Some((kind, messages))
+}
+
+async fn exchange_rpc(
+    service: &sync_service::jam::JamSyncService,
+    id: &str,
+    kind: u8,
+    messages: Vec<Vec<u8>>,
+) -> String {
+    use sync_service::jam::ExchangeRpcError;
+    match service.exchange(kind, messages).await {
+        Ok(messages) => {
+            // Write directly to the final RPC string: large CE148 segment
+            // replies would otherwise hold several hex copies in WASM memory.
+            use core::fmt::Write as _;
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let size: usize = messages.iter().map(|m| m.len() * 2 + 5).sum();
+            let mut out = String::with_capacity(id.len() + size + 96);
+            write!(out, r#"{{"jsonrpc":"2.0","id":{id},"result":{{"origin":"peer","requestedKind":{kind},"wireKind":{kind},"messages":["#).unwrap();
+            for (index, message) in messages.into_iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str("\"0x");
+                for byte in message {
+                    out.push(char::from(HEX[usize::from(byte >> 4)]));
+                    out.push(char::from(HEX[usize::from(byte & 15)]));
+                }
+                out.push('"');
+            }
+            out.push_str("]}}");
+            out
+        }
+        Err(ExchangeRpcError::Invalid(reason)) => parse::build_error_response(
+            id,
+            parse::ErrorResponse::InvalidParams(Some(&alloc::format!("CE{kind}: {reason}"))),
+            None,
+        ),
+        Err(ExchangeRpcError::Busy) => parse::build_error_response(
+            id,
+            parse::ErrorResponse::ApplicationDefined(-33022, "the JAM exchange slot is busy"),
+            None,
+        ),
+        Err(ExchangeRpcError::Unavailable) => parse::build_error_response(
+            id,
+            parse::ErrorResponse::ApplicationDefined(-33023, "no JAM peer completed the exchange"),
+            None,
+        ),
+        Err(ExchangeRpcError::Transport(reason)) => parse::build_error_response(
+            id,
+            parse::ErrorResponse::ApplicationDefined(
+                -33024,
+                &alloc::format!("CE{kind} stream failed: {reason:?}"),
+            ),
+            None,
+        ),
+    }
 }
 
 async fn public_block_request(
@@ -501,6 +625,7 @@ fn diagnostic_error(request_id: &str, error: sync_service::jam::DiagnosticError)
             use smoldot::jam::net::RequestError;
             let message = match reason {
                 RequestError::ResponseTooLarge => "CE128 response exceeds the local frame budget",
+                RequestError::InvalidResponse => "malformed CE128 response",
                 RequestError::NoData => "peer reset the CE128 stream with NoData",
                 RequestError::Transient => "peer reset the CE128 stream with a transient code",
                 RequestError::Rejected => "peer rejected the CE128 stream",
@@ -691,6 +816,7 @@ pub(crate) async fn run_jam<P: PlatformRef>(
     config: super::super::JamConfig<P>,
     requests: async_channel::Receiver<String>,
     responses: async_channel::Sender<String>,
+    large_request: Arc<core::sync::atomic::AtomicBool>,
 ) {
     let max_follows = usize::try_from(config.max_subscriptions).unwrap_or(usize::MAX);
     let mut follows: BTreeMap<String, JamFollow> = BTreeMap::new();
@@ -735,18 +861,36 @@ pub(crate) async fn run_jam<P: PlatformRef>(
                 }
             }
             Wake::Request(Ok(request)) => {
-                let (request_id, method) = match methods::parse_jsonrpc_client_to_server(&request) {
-                    Ok(parsed) => parsed,
-                    Err(methods::ParseClientToServerError::JsonRpcParse(_)) => {
-                        let _ = responses.send(parse::build_parse_error_response()).await;
-                        continue;
-                    }
-                    Err(methods::ParseClientToServerError::Method { request_id, error }) => {
-                        let _ = responses.send(error.to_json_error(request_id)).await;
-                        continue;
-                    }
-                    Err(methods::ParseClientToServerError::UnknownNotification { .. }) => continue,
-                };
+                let permit = (request.len() > super::super::JAM_RPC_BYTES)
+                    .then(|| super::super::LargeExchangePermit(large_request.clone()));
+                let (request_id, mut method) =
+                    match methods::parse_jsonrpc_client_to_server(&request) {
+                        Ok(parsed) => parsed,
+                        Err(methods::ParseClientToServerError::JsonRpcParse(_)) => {
+                            let _ = responses.send(parse::build_parse_error_response()).await;
+                            continue;
+                        }
+                        Err(methods::ParseClientToServerError::Method { request_id, error }) => {
+                            let _ = responses.send(error.to_json_error(request_id)).await;
+                            continue;
+                        }
+                        Err(methods::ParseClientToServerError::UnknownNotification { .. }) => {
+                            continue;
+                        }
+                    };
+                if let Some((kind, messages)) = take_exchange(&mut method) {
+                    let service = config.sync_service.clone();
+                    let responses = responses.clone();
+                    let id = String::from(request_id);
+                    config
+                        .platform
+                        .spawn_task("jam-public-exchange".into(), async move {
+                            let _permit = permit;
+                            let reply = exchange_rpc(&service, &id, kind, messages).await;
+                            let _ = responses.send(reply).await;
+                        });
+                    continue;
+                }
                 let response = match method {
                     methods::MethodCall::jamHead_unstable_follow {} => {
                         if follows.len() >= max_follows || sequence == u64::MAX {

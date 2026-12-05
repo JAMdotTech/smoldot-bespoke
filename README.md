@@ -64,7 +64,13 @@ built files in Chromium against a local JAM peer. The
 [wheel workflow](.github/workflows/python-wheel.yml) tests the installed native
 package on Linux x64, Windows x64 and macOS arm64. Both checks use this fork alone.
 
-## Public JAM requests in v0.1.1
+## Outbound JAM exchanges in v0.1.2
+
+Python and the browser can initiate CE131–CE152 with caller-supplied message
+bodies. Both return peer messages in wire order after FIN. CE149–152 follow
+the GRANDPA draft. [All 22 exchanges, inputs, outputs and examples](V0.1.2.md)
+
+## Public JAM requests introduced in v0.1.1
 
 The browser JSON-RPC and the Python `Ce128Client` expose the following methods.
 Pass hashes as 32 bytes and state keys as 31 bytes. Python takes bytes and

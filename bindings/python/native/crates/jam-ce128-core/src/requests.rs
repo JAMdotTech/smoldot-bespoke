@@ -6,6 +6,7 @@ use super::{
     open_authenticated_up0_session,
 };
 use smoldot::jam::{
+    exchange::{ExchangeKind, ExchangeLimits, MAX_EXCHANGE_MESSAGES, validate_request},
     net::{Event, ProtocolError, SubstreamKind},
     requests::{advertised_tip, block_spans, empty_reason, validate_state},
     trie::{StateRequest, StateResponse},
@@ -20,9 +21,36 @@ pub enum PeerRequest {
     Blocks(BlockRequest),
     Headers(BlockRequest),
     State(StateRequest),
+    Exchange { kind: u8, messages: Vec<Vec<u8>> },
+}
+
+impl ClientConfig {
+    pub fn exchange_limits(&self) -> ExchangeLimits {
+        ExchangeLimits {
+            max_bytes: self.max_response_bytes,
+            max_messages: MAX_EXCHANGE_MESSAGES,
+        }
+    }
 }
 
 impl PeerRequest {
+    pub fn outbound(
+        config: &ClientConfig,
+        kind: u8,
+        messages: Vec<Vec<u8>>,
+    ) -> Result<Self, Ce128Error> {
+        let invalid = |e| Ce128Error::Configuration(format!("invalid CE{kind} request: {e:?}"));
+        let protocol = ExchangeKind::new(kind).map_err(invalid)?;
+        validate_request(
+            &config.params()?,
+            protocol,
+            &messages,
+            config.exchange_limits(),
+        )
+        .map_err(invalid)?;
+        Ok(Self::Exchange { kind, messages })
+    }
+
     pub fn range(
         hash: super::Hash,
         direction: u8,
@@ -67,6 +95,7 @@ impl PeerRequest {
 }
 
 pub enum PeerResponse {
+    Exchange(Vec<Vec<u8>>),
     Range {
         payload: Vec<u8>,
         items: Vec<Vec<u8>>,
@@ -117,23 +146,34 @@ pub async fn exchange(
 async fn exchange_in_session(
     config: &ClientConfig,
     session: &mut AuthenticatedUp0Session,
-    request: PeerRequest,
+    mut request: PeerRequest,
 ) -> Result<PeerResponse, Ce128Error> {
     let driver = &mut session.driver;
-    let (id, label) = match &request {
+    let exchange_label;
+    let (id, label) = match &mut request {
+        PeerRequest::Exchange { kind, messages } => {
+            exchange_label = format!("CE{kind}");
+            (
+                driver
+                    .protocol
+                    .request_exchange(*kind, std::mem::take(messages)),
+                exchange_label.as_str(),
+            )
+        }
         PeerRequest::Blocks(range) | PeerRequest::Headers(range) => (
             driver.protocol.request_diagnostic_blocks(range.clone()),
             "CE128",
         ),
-        PeerRequest::State(state) => (
-            driver.protocol.request_exact_state(state.clone()),
-            "CE129",
-        ),
+        PeerRequest::State(state) => (driver.protocol.request_exact_state(state.clone()), "CE129"),
     };
     let id =
         id.map_err(|error| Ce128Error::Configuration(format!("cannot queue {label}: {error:?}")))?;
     let (stream_id, kind, mut sender, mut receiver) = driver.open_next(&session.connection).await?;
     let expected = match request {
+        PeerRequest::Exchange { kind, .. } => SubstreamKind::Exchange {
+            request_id: id,
+            kind,
+        },
         PeerRequest::State(_) => SubstreamKind::Ce129 { request_id: id },
         _ => SubstreamKind::Ce128 { request_id: id },
     };
@@ -144,6 +184,14 @@ async fn exchange_in_session(
     let event =
         await_response(driver, &session.connection, stream_id, &mut receiver, label).await?;
     match (request, event) {
+        (
+            PeerRequest::Exchange { kind, .. },
+            Event::ExchangeResponse {
+                request_id,
+                kind: received,
+                messages,
+            },
+        ) if request_id == id && kind == received => Ok(PeerResponse::Exchange(messages)),
         (
             request @ (PeerRequest::Blocks(_) | PeerRequest::Headers(_)),
             Event::DiagnosticBlockResponse {

@@ -11,7 +11,15 @@ Applications own finality policy and persistence. A collector must authenticate
 the original header byte span against a trusted hash with BLAKE2b-256 before
 storing it.
 
-## Exact requests in v0.1.1
+## Outbound exchanges in v0.1.2
+
+Each method from `client.request_ce131(messages)` through
+`client.request_ce152(messages)` takes a list or tuple of encoded message
+bodies. Supply each body as `bytes`. The client frames them, sends them in one
+stream, and returns an `ExchangeResult` with a tuple of original peer messages.
+[Message layouts and Python examples](../../V0.1.2.md)
+
+## Exact requests introduced in v0.1.1
 
 Configure `Ce128Client` with the chain's `protocol_version="0.8.0"` or
 `"0.8.1"` and the connection deadline in `request_timeout_ms` (default
@@ -272,7 +280,7 @@ The native tests use the fork's [CE128 vectors](../../contracts/jam-ce128/v1/)
 and [recorded CE129 exchange](../../lib/src/jam/trie/fixtures/polkajam-ce129.json).
 The authenticated peer fixture binds UDP on loopback. The release wheel is under
 `target/wheels/` at the fork root. For example, a Windows x64 build produces
-`jam_explorer_jam_client-0.1.1-cp312-abi3-win_amd64.whl`.
+`jam_explorer_jam_client-0.1.2-cp312-abi3-win_amd64.whl`.
 
 From `bindings/python`, run the fork's installed-wheel check with a supported
 interpreter. Replace `<wheel-name>` with the filename printed by Maturin.

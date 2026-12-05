@@ -1486,12 +1486,13 @@ fn request_error(reason: RequestError) -> Ce128Error {
         RequestError::ResponseTooLarge => {
             Ce128Error::Framing("JAMNP response exceeded its size limit".into())
         }
+        RequestError::InvalidResponse => Ce128Error::Framing("invalid JAMNP response".into()),
         RequestError::Cancelled | RequestError::Timeout => Ce128Error::Closed,
         RequestError::Transient => {
             Ce128Error::Connection("peer temporarily rejected request".into())
         }
         RequestError::Rejected | RequestError::ResetWithoutCode | RequestError::OpenFailed => {
-            Ce128Error::Connection(format!("peer rejected CE128 request: {reason:?}"))
+            Ce128Error::Connection(format!("peer rejected JAMNP request: {reason:?}"))
         }
     }
 }
