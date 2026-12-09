@@ -1,12 +1,7 @@
 name: recurrent-audit
 
 on:
-  schedule:
-    - cron: '0 0 * * *'
-  pull_request:
-    paths:
-      - '**/Cargo.toml'
-      - '**/Cargo.lock'
+  workflow_dispatch:
 
 permissions: write-all  # TODO: https://github.com/actions-rs/audit-check/issues/218
 

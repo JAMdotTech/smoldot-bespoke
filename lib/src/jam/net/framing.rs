@@ -122,6 +122,38 @@ pub(super) struct Writer {
 }
 
 impl Writer {
+    /// Encodes one kind byte followed by separately framed messages. The
+    /// aggregate payload budget excludes the kind and four-byte prefixes.
+    pub(super) fn messages(
+        kind: u8,
+        messages: &[Vec<u8>],
+        max: usize,
+    ) -> Result<Self, ProtocolError> {
+        let payload = messages
+            .iter()
+            .try_fold(0usize, |total, message| total.checked_add(message.len()))
+            .filter(|&total| total <= max)
+            .ok_or(ProtocolError::MessageTooLarge)?;
+        let capacity = messages
+            .len()
+            .checked_mul(4)
+            .and_then(|prefixes| prefixes.checked_add(1))
+            .and_then(|prefixes| prefixes.checked_add(payload))
+            .ok_or(ProtocolError::MessageTooLarge)?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(capacity)
+            .map_err(|_| ProtocolError::AllocationFailed)?;
+        bytes.push(kind);
+        for message in messages {
+            let length =
+                u32::try_from(message.len()).map_err(|_| ProtocolError::MessageTooLarge)?;
+            bytes.extend_from_slice(&length.to_le_bytes());
+            bytes.extend_from_slice(message);
+        }
+        Ok(Self { bytes, position: 0 })
+    }
+
     pub(super) fn new(kind: Option<u8>, payload: &[u8], max: usize) -> Result<Self, ProtocolError> {
         if payload.len() > max {
             return Err(ProtocolError::MessageTooLarge);

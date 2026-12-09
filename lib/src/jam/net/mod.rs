@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later WITH Classpath-exception-2.0
 
-//! Bounded, sans-io JAMNP-S UP0 and CE128, CE129, CE130, CE153 initiator.
+//! Bounded, sans-io JAMNP-S UP0 and CE128–153 initiator.
 //!
 //! The transport supplies authenticated bidirectional streams. Only their opener
 //! sends a kind byte. Call [`Connection::desired_outgoing_substreams`], then report
@@ -24,7 +24,11 @@
 //! Memory holds at most `max_streams` frames, each bounded by the larger of
 //! `max_message_size` and `max_warp_message_size`, plus `max_pending_requests`
 //! request records and decoded objects bounded by the frame and Params.
-//! Output backpressure retains at most one outgoing frame per stream. The
+//! Each CE131–152 exchange has separate bounds for total payload and frame
+//! count in each direction. Its payload limit defaults to `max_message_size`
+//! and is always capped at [`crate::jam::exchange::MAX_EXCHANGE_BYTES`].
+//! A pending exchange owns its bounded request.
+//! Output backpressure retains only the unsent request buffer per stream. The
 //! caller must bound transport buffers and event retention, and enforce open,
 //! handshake, response and idle deadlines via cancellation/reset APIs or
 //! dropping the connection. No I/O or clock is owned.
@@ -34,6 +38,7 @@ mod ce129;
 mod ce130;
 mod ce153;
 mod diagnostic_finality;
+mod exchange;
 mod framing;
 pub mod raw;
 mod up0;
@@ -86,6 +91,7 @@ pub enum SubstreamKind {
     RawCe128 { request_id: RequestId },
     Ce129 { request_id: RequestId },
     Ce130 { request_id: RequestId },
+    Exchange { request_id: RequestId, kind: u8 },
     Ce153 { request_id: RequestId },
 }
 
@@ -121,6 +127,8 @@ pub enum RequestError {
     NoBlocks,
     /// The response exceeded the local frame budget for an isolated request.
     ResponseTooLarge,
+    /// The peer sent an incomplete or invalid CE131–152 response.
+    InvalidResponse,
     /// The peer reset the stream with JAMNP-S `NoData`: it does not hold what was asked for.
     NoData,
     /// The peer reset the stream with a transient code (busy, concurrency, rate limit,
@@ -140,6 +148,13 @@ pub enum RequestError {
 // UP0 announcements stay inline to avoid an allocation per header.
 #[allow(clippy::large_enum_variant)]
 pub enum Event {
+    /// Original deframed messages from one successful exchange, after peer FIN.
+    /// An acknowledgment-only stream returns an empty list.
+    ExchangeResponse {
+        request_id: RequestId,
+        kind: u8,
+        messages: Vec<Vec<u8>>,
+    },
     /// Decoded but unverified state proof, emitted only after both messages and FIN.
     /// `request_wire` and `response_wire` are the exact JAM CE application
     /// substream bytes, not WebTransport, QUIC, or TLS packets.
@@ -243,10 +258,18 @@ struct RawBlockRequest {
     return_header_spans: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StateResponseMode {
+    Standard,
+    Diagnostic,
+    Exact,
+}
+
 enum Request {
+    Exchange(Box<exchange::Exchange>),
     State {
         request: StateRequest,
-        diagnostic: bool,
+        mode: StateResponseMode,
     },
     Block {
         request: BlockRequest,
@@ -261,6 +284,10 @@ enum Request {
 impl Request {
     fn kind(&self, request_id: RequestId) -> SubstreamKind {
         match self {
+            Self::Exchange(exchange) => SubstreamKind::Exchange {
+                request_id,
+                kind: exchange.kind.id(),
+            },
             Self::State { .. } => SubstreamKind::Ce129 { request_id },
             Self::Block { .. } => SubstreamKind::Ce128 { request_id },
             Self::RawBlock(_) => SubstreamKind::RawCe128 { request_id },
@@ -276,6 +303,10 @@ impl Request {
 }
 
 enum Stream {
+    Exchange {
+        id: RequestId,
+        exchange: Box<exchange::Exchange>,
+    },
     Ce129(Box<ce129::Ce129>),
     Incoming,
     Up0(up0::Up0),
@@ -379,6 +410,16 @@ impl Connection {
         }
         self.streams.try_reserve(1).map_err(|_| Error::Limit)?;
         let stream = match kind {
+            SubstreamKind::Exchange { request_id, .. } => {
+                let position = self.opening_position(request_id, kind)?;
+                let Request::Exchange(exchange) = self.pending.remove(position).request else {
+                    unreachable!("reserved kind checked above");
+                };
+                Stream::Exchange {
+                    id: request_id,
+                    exchange,
+                }
+            }
             SubstreamKind::Up0 => {
                 if self.up != UpState::Opening {
                     return Err(Error::InvalidState);
@@ -393,23 +434,12 @@ impl Connection {
             | SubstreamKind::Ce129 { request_id }
             | SubstreamKind::Ce130 { request_id }
             | SubstreamKind::Ce153 { request_id } => {
-                let position = self
-                    .pending
-                    .iter()
-                    .position(|p| p.id == request_id && p.opening && p.request.kind(p.id) == kind)
-                    .ok_or(Error::InvalidState)?;
+                let position = self.opening_position(request_id, kind)?;
                 let stream = match &self.pending[position].request {
-                    Request::State {
-                        request,
-                        diagnostic,
-                    } => Stream::Ce129(Box::new(
-                        ce129::Ce129::new(
-                            request_id,
-                            request,
-                            self.limits.max_message_size,
-                            *diagnostic,
-                        )
-                        .map_err(Error::Protocol)?,
+                    Request::Exchange(_) => unreachable!("reserved kind checked above"),
+                    Request::State { request, mode } => Stream::Ce129(Box::new(
+                        ce129::Ce129::new(request_id, request, self.limits.max_message_size, *mode)
+                            .map_err(Error::Protocol)?,
                     )),
                     Request::Block {
                         request,
@@ -453,6 +483,13 @@ impl Connection {
         Ok(())
     }
 
+    fn opening_position(&self, id: RequestId, kind: SubstreamKind) -> Result<usize, Error> {
+        self.pending
+            .iter()
+            .position(|p| p.id == id && p.opening && p.request.kind(p.id) == kind)
+            .ok_or(Error::InvalidState)
+    }
+
     /// Opening UP0 failure is terminal; CE failure frees its request and slot.
     pub fn outgoing_open_failed(&mut self, kind: SubstreamKind) -> Result<Event, Error> {
         if self.closed {
@@ -462,16 +499,13 @@ impl Connection {
             SubstreamKind::Up0 if self.up == UpState::Opening => {
                 Ok(self.fail(ProtocolError::Up0Lost))
             }
-            SubstreamKind::Ce128 { request_id }
+            SubstreamKind::Exchange { request_id, .. }
+            | SubstreamKind::Ce128 { request_id }
             | SubstreamKind::RawCe128 { request_id }
             | SubstreamKind::Ce129 { request_id }
             | SubstreamKind::Ce130 { request_id }
             | SubstreamKind::Ce153 { request_id } => {
-                let position = self
-                    .pending
-                    .iter()
-                    .position(|p| p.id == request_id && p.opening && p.request.kind(p.id) == kind)
-                    .ok_or(Error::InvalidState)?;
+                let position = self.opening_position(request_id, kind)?;
                 self.pending.remove(position);
                 Ok(Event::RequestFailed {
                     request_id,
@@ -629,7 +663,7 @@ impl Connection {
         }
         self.queue_request(Request::State {
             request,
-            diagnostic: false,
+            mode: StateResponseMode::Standard,
         })
     }
 
@@ -637,16 +671,27 @@ impl Connection {
     /// on the wire, including zero, while local frame and allocation limits
     /// continue to bound the response.
     pub fn request_diagnostic_state(&mut self, request: StateRequest) -> Result<RequestId, Error> {
+        self.queue_state_capture(request, StateResponseMode::Diagnostic)
+    }
+
+    /// Preserves the peer-facing maximum independently of the local aggregate cap.
+    /// Both deframed response messages together must fit `Limits::max_message_size`.
+    pub fn request_exact_state(&mut self, request: StateRequest) -> Result<RequestId, Error> {
+        self.queue_state_capture(request, StateResponseMode::Exact)
+    }
+
+    fn queue_state_capture(
+        &mut self,
+        request: StateRequest,
+        mode: StateResponseMode,
+    ) -> Result<RequestId, Error> {
         if request.start > request.end {
             return Err(Error::InvalidRequest);
         }
         if self.limits.max_message_size < 98 {
             return Err(Error::Limit);
         }
-        self.queue_request(Request::State {
-            request,
-            diagnostic: true,
-        })
+        self.queue_request(Request::State { request, mode })
     }
 
     /// Queues a CE153 request sharing the pending-request budget with CE128/129/130.
@@ -663,6 +708,41 @@ impl Connection {
         self.queue_request(Request::DiagnosticFinality(request))
     }
 
+    /// Starts one explicit CE131–152 exchange. The caller supplies the original
+    /// messages without lengths or kind. Validation precedes stream reservation.
+    pub fn request_exchange(
+        &mut self,
+        kind: u8,
+        messages: Vec<Vec<u8>>,
+    ) -> Result<RequestId, Error> {
+        self.request_exchange_with_byte_limit(
+            kind,
+            messages,
+            self.limits
+                .max_message_size
+                .min(crate::jam::exchange::MAX_EXCHANGE_BYTES),
+        )
+    }
+
+    /// Like [`Self::request_exchange`] with an explicit aggregate budget per
+    /// direction. This supports bundles and segment data on light-client
+    /// connections that use smaller frame limits for automatic sync.
+    pub fn request_exchange_with_byte_limit(
+        &mut self,
+        kind: u8,
+        messages: Vec<Vec<u8>>,
+        max_bytes: usize,
+    ) -> Result<RequestId, Error> {
+        if self.closed {
+            return Err(Error::Closed);
+        }
+        if max_bytes > crate::jam::exchange::MAX_EXCHANGE_BYTES {
+            return Err(Error::Limit);
+        }
+        let exchange = exchange::Exchange::new(kind, &messages, &self.params, max_bytes)?;
+        self.queue_request(Request::Exchange(Box::new(exchange)))
+    }
+
     fn queue_request(&mut self, request: Request) -> Result<RequestId, Error> {
         if self.closed {
             return Err(Error::Closed);
@@ -674,6 +754,7 @@ impl Connection {
                 matches!(
                     s,
                     Stream::Ce128(_)
+                        | Stream::Exchange { .. }
                         | Stream::RawCe128(_)
                         | Stream::Ce129(_)
                         | Stream::Ce130(_)
@@ -743,6 +824,7 @@ impl Connection {
             .streams
             .iter()
             .position(|(_, s)| match s {
+                Stream::Exchange { id, .. } => *id == request_id,
                 Stream::Ce129(c) => c.id == request_id,
                 Stream::Ce128(c) => c.id == request_id,
                 Stream::RawCe128(c) => c.id == request_id,
@@ -761,6 +843,10 @@ impl Connection {
     pub fn substream_reset(&mut self, id: SubstreamId, reason: RequestError) -> Option<Event> {
         let position = self.streams.iter().position(|(other, _)| *other == id)?;
         match self.streams.remove(position).1 {
+            Stream::Exchange { id, .. } => Some(Event::RequestFailed {
+                request_id: id,
+                reason,
+            }),
             Stream::Ce129(c) => Some(Event::RequestFailed {
                 request_id: c.id,
                 reason,
@@ -863,6 +949,14 @@ impl Connection {
             }
         }
         let result = match &mut self.streams[position].1 {
+            Stream::Exchange { id, exchange } => exchange.drive(
+                *id,
+                &self.params,
+                &mut remaining,
+                peer_fin,
+                output,
+                &mut progress,
+            ),
             Stream::Ce129(ce) => {
                 progress.written = ce.writer.write(output);
                 if ce.writer.is_empty() && !ce.fin_sent {
@@ -950,6 +1044,7 @@ impl Connection {
                     event,
                     Some(
                         Event::BlockResponse { .. }
+                            | Event::ExchangeResponse { .. }
                             | Event::DiagnosticBlockResponse { .. }
                             | Event::RawBlockResponse { .. }
                             | Event::RawBlockHeadersResponse { .. }
@@ -968,11 +1063,20 @@ impl Connection {
             Err(ProtocolError::MessageTooLarge)
                 if matches!(
                     &self.streams[position].1,
-                    Stream::Ce128(_) | Stream::DiagnosticFinality(_)
-                ) || matches!(&self.streams[position].1, Stream::Ce129(ce) if ce.diagnostic) =>
+                    Stream::Ce128(_) | Stream::DiagnosticFinality(_) | Stream::Exchange { .. }
+                ) || matches!(&self.streams[position].1, Stream::Ce129(ce) if ce.is_diagnostic()) =>
             {
                 // A response can exceed our local byte budget. Drop only its stream.
                 progress.event = self.substream_reset(id, RequestError::ResponseTooLarge);
+                progress.reset = true;
+            }
+            Err(
+                ProtocolError::UnexpectedFin
+                | ProtocolError::TrailingResponse
+                | ProtocolError::ResponseMismatch
+                | ProtocolError::Decode(_),
+            ) if matches!(self.streams[position].1, Stream::Exchange { .. }) => {
+                progress.event = self.substream_reset(id, RequestError::InvalidResponse);
                 progress.reset = true;
             }
             Err(error) => {

@@ -602,6 +602,51 @@ define_methods! {
     /// Describes the local JAM client's installed protocol operations and mode.
     /// This inventory does not make requests to a peer.
     jam_unstable_capabilities() -> serde_json::Value,
+    /// Fetches the original block sequence and its individual complete blocks through CE128.
+    jam_unstable_requestCe128(
+        #[rename = "blockHash"] block_hash: HashHexString,
+        direction: u8,
+        #[rename = "maxBlocks"] max_blocks: u32
+    ) -> serde_json::Value,
+    /// Returns both CE129 response messages for an exact, inclusive peer-reported range.
+    jam_unstable_requestCe129(
+        #[rename = "blockHash"] block_hash: HashHexString,
+        #[rename = "startKey"] start_key: StateKeyHexString,
+        #[rename = "endKey"] end_key: StateKeyHexString,
+        #[rename = "maxSize"] max_size: u32
+    ) -> serde_json::Value,
+    /// Returns a local placeholder for the requested justification.
+    jam_unstable_requestCe130(#[rename = "blockHash"] block_hash: HashHexString) -> serde_json::Value,
+    jam_unstable_requestCe131(messages: JamExchangeMessages) -> serde_json::Value,
+    jam_unstable_requestCe132(messages: JamExchangeMessages) -> serde_json::Value,
+    jam_unstable_requestCe133(messages: JamExchangeMessages) -> serde_json::Value,
+    jam_unstable_requestCe134(messages: JamExchangeMessages) -> serde_json::Value,
+    jam_unstable_requestCe135(messages: JamExchangeMessages) -> serde_json::Value,
+    jam_unstable_requestCe136(messages: JamExchangeMessages) -> serde_json::Value,
+    jam_unstable_requestCe137(messages: JamExchangeMessages) -> serde_json::Value,
+    jam_unstable_requestCe138(messages: JamExchangeMessages) -> serde_json::Value,
+    jam_unstable_requestCe139(messages: JamExchangeMessages) -> serde_json::Value,
+    jam_unstable_requestCe140(messages: JamExchangeMessages) -> serde_json::Value,
+    jam_unstable_requestCe141(messages: JamExchangeMessages) -> serde_json::Value,
+    jam_unstable_requestCe142(messages: JamExchangeMessages) -> serde_json::Value,
+    jam_unstable_requestCe143(messages: JamExchangeMessages) -> serde_json::Value,
+    jam_unstable_requestCe144(messages: JamExchangeMessages) -> serde_json::Value,
+    jam_unstable_requestCe145(messages: JamExchangeMessages) -> serde_json::Value,
+    jam_unstable_requestCe146(messages: JamExchangeMessages) -> serde_json::Value,
+    jam_unstable_requestCe147(messages: JamExchangeMessages) -> serde_json::Value,
+    jam_unstable_requestCe148(messages: JamExchangeMessages) -> serde_json::Value,
+    jam_unstable_requestCe149(messages: JamExchangeMessages) -> serde_json::Value,
+    jam_unstable_requestCe150(messages: JamExchangeMessages) -> serde_json::Value,
+    jam_unstable_requestCe151(messages: JamExchangeMessages) -> serde_json::Value,
+    jam_unstable_requestCe152(messages: JamExchangeMessages) -> serde_json::Value,
+    /// Returns a local placeholder for the requested starting validator set.
+    jam_unstable_requestCe153(#[rename = "setId"] set_id: u32) -> serde_json::Value,
+    /// Projects original header bytes from one CE128 block sequence.
+    jam_unstable_requestCe154(
+        #[rename = "blockHash"] block_hash: HashHexString,
+        direction: u8,
+        #[rename = "maxHeaders"] max_headers: u32
+    ) -> serde_json::Value,
     /// Reads the explorer's small, proof-verified JAM static-state snapshot.
     ///
     /// This is a JAM-specific, unstable method. It is deliberately separate
@@ -681,6 +726,55 @@ define_methods! {
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct HexString(pub Vec<u8>);
+
+/// Ordered, deframed messages in one public JAM exchange. Decode each hex
+/// string within the browser's aggregate payload and message-count budgets.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(transparent)]
+pub struct JamExchangeMessages(pub Vec<HexString>);
+
+impl<'de> serde::Deserialize<'de> for JamExchangeMessages {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MessagesVisitor;
+        impl<'de> serde::de::Visitor<'de> for MessagesVisitor {
+            type Value = JamExchangeMessages;
+
+            fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+                out.write_str("an array of 0x-prefixed message payloads")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                use serde::de::Error as _;
+
+                let mut messages = Vec::new();
+                let mut remaining = crate::jam::exchange::MAX_EXCHANGE_BYTES;
+                #[derive(serde::Deserialize)]
+                struct HexText<'a>(#[serde(borrow)] Cow<'a, str>);
+                while let Some(HexText(encoded)) = seq.next_element::<HexText<'_>>()? {
+                    if messages.len() == crate::jam::exchange::MAX_EXCHANGE_MESSAGES {
+                        return Err(A::Error::custom("too many JAM exchange messages"));
+                    }
+                    let digits = encoded
+                        .strip_prefix("0x")
+                        .ok_or_else(|| A::Error::custom("expected 0x-prefixed hex"))?;
+                    if digits.len() > remaining * 2 {
+                        return Err(A::Error::custom(
+                            "JAM exchange exceeds the local byte budget",
+                        ));
+                    }
+                    let bytes = hex::decode(digits).map_err(A::Error::custom)?;
+                    remaining -= bytes.len();
+                    messages.push(HexString(bytes));
+                }
+                Ok(JamExchangeMessages(messages))
+            }
+        }
+        deserializer.deserialize_seq(MessagesVisitor)
+    }
+}
 
 impl AsRef<[u8]> for HexString {
     fn as_ref(&self) -> &[u8] {

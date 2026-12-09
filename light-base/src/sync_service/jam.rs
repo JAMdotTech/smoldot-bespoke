@@ -155,7 +155,7 @@ impl Config {
                 })
                 .collect()
         };
-        if peers.is_empty() && genesis.is_empty() {
+        if peers.is_empty() && genesis.is_empty() && !spec.announcement_only() {
             return Err(ConfigError::NoDialablePeer);
         }
         let root = verified_genesis(&params, header.clone(), state);
@@ -242,6 +242,9 @@ struct State {
     /// from sync and state-availability requests so its outcome can be shown
     /// to the browser without changing the header tree.
     diagnostic_ce128: Option<PendingCe128Diagnostic>,
+    /// Once a handshaken connection claims an exchange, it owns the reply.
+    /// Requests are never replayed on another peer after a disconnect.
+    exchange: Option<PendingExchange>,
     manual_finality: Option<PendingFinalityDiagnostic>,
     params: Params,
     subscribers: Vec<async_channel::Sender<Notification>>,
@@ -313,6 +316,22 @@ struct PendingFinalityDiagnostic {
     send_back: futures_channel::oneshot::Sender<Result<FinalityDiagnostic, DiagnosticError>>,
 }
 
+pub(crate) enum ExchangeRpcError {
+    Invalid(smoldot::jam::exchange::ExchangeError),
+    Busy,
+    Unavailable,
+    Transport(net::RequestError),
+}
+
+type ExchangeResult = Result<Vec<Vec<u8>>, ExchangeRpcError>;
+type ExchangeReply = futures_channel::oneshot::Sender<ExchangeResult>;
+
+struct PendingExchange {
+    kind: u8,
+    messages: Vec<Vec<u8>>,
+    send_back: ExchangeReply,
+}
+
 pub(crate) struct FinalityDiagnostic {
     pub request: net::FinalityRequest,
     pub peer: Option<String>,
@@ -340,6 +359,13 @@ pub(crate) struct Ce128Diagnostic {
 pub(crate) struct Ce128Request {
     pub block: BlockRequest,
     pub capture: bool,
+    pub projection: Option<BlockProjection>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlockProjection {
+    Blocks,
+    Headers,
 }
 
 impl Ce128Request {
@@ -361,6 +387,7 @@ impl Ce128Request {
                 max_blocks: max_blocks.unwrap_or(1),
             },
             capture,
+            projection: None,
         })
     }
 }
@@ -368,6 +395,11 @@ impl Ce128Request {
 #[derive(Debug)]
 pub(crate) enum Ce128Response {
     Legacy(Ce128Diagnostic),
+    Public {
+        payload: Vec<u8>,
+        items: Vec<Vec<u8>>,
+        empty_reason: Option<&'static str>,
+    },
     Exchange {
         request: BlockRequest,
         peer: Option<String>,
@@ -384,9 +416,15 @@ pub(crate) struct Ce129RangeDiagnostic {
     pub request: StateRequest,
     pub peer: Option<String>,
     pub elapsed_ms: u64,
-    pub response: Result<trie::StateResponse, String>,
+    pub response: Result<trie::StateResponse, Ce129RangeError>,
     pub request_wire: Vec<u8>,
     pub response_wire: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Ce129RangeError {
+    pub kind: net::ProtocolError,
+    pub diagnostic: String,
 }
 
 /// A completed exact-key CE129 diagnostic. The target is supplied by the
@@ -506,6 +544,16 @@ impl State {
         if self.announcement_only && !request.capture {
             return Err(DiagnosticError::Unavailable);
         }
+        if self.peer_count == 0 && request.projection.is_some() {
+            return Err(DiagnosticError::Unavailable);
+        }
+        if self
+            .diagnostic_ce128
+            .as_ref()
+            .is_some_and(|p| p.owner.is_none() && p.send_back.is_canceled())
+        {
+            self.diagnostic_ce128 = None;
+        }
         if self.diagnostic_ce128.is_some() {
             return Err(DiagnosticError::Busy);
         }
@@ -521,6 +569,13 @@ impl State {
     /// Reserves the user-requested CE128 probe for one connected peer. A
     /// failed attempt completes the diagnostic rather than changing sync.
     pub(super) fn reserve_ce128_diagnostic(&mut self, peer: usize) -> Option<Ce128Request> {
+        if self
+            .diagnostic_ce128
+            .as_ref()
+            .is_some_and(|p| p.owner.is_none() && p.send_back.is_canceled())
+        {
+            self.diagnostic_ce128 = None;
+        }
         let pending = self.diagnostic_ce128.as_mut()?;
         if pending.owner.is_some() {
             return None;
@@ -727,6 +782,7 @@ pub(crate) enum StateSnapshotError {
 }
 
 enum ForegroundRequest {
+    Exchange(PendingExchange),
     Subscribe(SubscribeRequest),
     StateSnapshot {
         send_back: futures_channel::oneshot::Sender<Result<StateSnapshot, StateSnapshotError>>,
@@ -750,6 +806,7 @@ enum ForegroundRequest {
     },
     DiagnosticCe129Range {
         request: StateRequest,
+        public: bool,
         send_back: futures_channel::oneshot::Sender<Result<Ce129RangeDiagnostic, DiagnosticError>>,
     },
     FinalityDiagnostic {
@@ -759,6 +816,19 @@ enum ForegroundRequest {
 }
 
 impl JamSyncService {
+    pub(crate) async fn exchange(&self, kind: u8, messages: Vec<Vec<u8>>) -> ExchangeResult {
+        let (send_back, rx) = futures_channel::oneshot::channel();
+        self.to_background
+            .send(ForegroundRequest::Exchange(PendingExchange {
+                kind,
+                messages,
+                send_back,
+            }))
+            .await
+            .map_err(|_| ExchangeRpcError::Unavailable)?;
+        rx.await.unwrap_or(Err(ExchangeRpcError::Unavailable))
+    }
+
     /// Spawns the driver of the chain `config` describes.
     pub(crate) fn new<P: PlatformRef>(platform: P, log_name: String, config: Config) -> Self {
         let (to_background, from_foreground) = async_channel::bounded(16);
@@ -875,10 +945,15 @@ impl JamSyncService {
     pub(crate) async fn diagnostic_ce129_range(
         &self,
         request: StateRequest,
+        public: bool,
     ) -> Result<Ce129RangeDiagnostic, DiagnosticError> {
         let (send_back, rx) = futures_channel::oneshot::channel();
         self.to_background
-            .send(ForegroundRequest::DiagnosticCe129Range { request, send_back })
+            .send(ForegroundRequest::DiagnosticCe129Range {
+                request,
+                public,
+                send_back,
+            })
             .await
             .map_err(|_| DiagnosticError::Unavailable)?;
         rx.await.unwrap_or(Err(DiagnosticError::Unavailable))
@@ -1197,7 +1272,11 @@ async fn run<P: PlatformRef>(
     rx: async_channel::Receiver<ForegroundRequest>,
 ) {
     // Slots keep their index for life; only their candidate changes.
-    let slots = MAX_PEERS;
+    let slots = if config.peers.is_empty() && config.genesis.is_empty() {
+        0
+    } else {
+        MAX_PEERS
+    };
     let pool = Pool::new(
         config.peers,
         config.genesis,
@@ -1241,6 +1320,7 @@ async fn run<P: PlatformRef>(
         peer_attested_target: None,
         peer_availability_target: None,
         diagnostic_ce128: None,
+        exchange: None,
         manual_finality: None,
         params: config.params.clone(),
         subscribers: Vec::new(),
@@ -1261,6 +1341,74 @@ async fn run<P: PlatformRef>(
     let foreground = async {
         while let Ok(request) = rx.recv().await {
             match request {
+                ForegroundRequest::Exchange(PendingExchange {
+                    kind,
+                    messages,
+                    mut send_back,
+                }) => {
+                    use smoldot::jam::exchange::{
+                        ExchangeKind, ExchangeLimits, MAX_EXCHANGE_MESSAGES, validate_request,
+                    };
+                    let mut state = state.lock().await;
+                    let checked = ExchangeKind::new(kind).and_then(|kind| {
+                        validate_request(
+                            &state.params,
+                            kind,
+                            &messages,
+                            ExchangeLimits {
+                                max_bytes: smoldot::jam::exchange::MAX_EXCHANGE_BYTES,
+                                max_messages: MAX_EXCHANGE_MESSAGES,
+                            },
+                        )
+                    });
+                    if let Err(reason) = checked {
+                        let _ = send_back.send(Err(ExchangeRpcError::Invalid(reason)));
+                        continue;
+                    }
+                    if state.peer_count == 0 || state.stopped {
+                        let _ = send_back.send(Err(ExchangeRpcError::Unavailable));
+                        continue;
+                    }
+                    if state
+                        .exchange
+                        .as_ref()
+                        .is_some_and(|p| !p.send_back.is_canceled())
+                    {
+                        let _ = send_back.send(Err(ExchangeRpcError::Busy));
+                        continue;
+                    }
+                    let (reply, result) = futures_channel::oneshot::channel();
+                    state.exchange = Some(PendingExchange {
+                        kind,
+                        messages,
+                        send_back: reply,
+                    });
+                    drop(state);
+                    let timeout = platform.sleep(TIMEOUT);
+                    platform.spawn_task("jam-exchange-result".into(), async move {
+                        let outcome = future::or(
+                            async {
+                                Some(result.await.unwrap_or(Err(ExchangeRpcError::Unavailable)))
+                            },
+                            future::or(
+                                async {
+                                    timeout.await;
+                                    Some(Err(ExchangeRpcError::Transport(
+                                        net::RequestError::Timeout,
+                                    )))
+                                },
+                                async {
+                                    send_back.cancellation().await;
+                                    None
+                                },
+                            ),
+                        )
+                        .await;
+                        if let Some(outcome) = outcome {
+                            let _ = send_back.send(outcome);
+                        }
+                    });
+                }
                 ForegroundRequest::Subscribe(request) => {
                     let snapshot = state
                         .lock()
@@ -1288,8 +1436,22 @@ async fn run<P: PlatformRef>(
                 }
                 ForegroundRequest::DiagnosticCe128 { request, send_back } => {
                     let state = state.clone();
+                    let timeout = request
+                        .projection
+                        .is_some()
+                        .then(|| platform.sleep(TIMEOUT));
                     platform.spawn_task("jam-diagnostic-ce128".into(), async move {
-                        let _ = send_back.send(read_ce128_diagnostic(&state, request).await);
+                        let read = read_ce128_diagnostic(&state, request);
+                        let result = if let Some(timeout) = timeout {
+                            future::or(read, async {
+                                timeout.await;
+                                Err(DiagnosticError::BlockTransport(net::RequestError::Timeout))
+                            })
+                            .await
+                        } else {
+                            read.await
+                        };
+                        let _ = send_back.send(result);
                     });
                 }
                 ForegroundRequest::DiagnosticCe129 {
@@ -1317,15 +1479,38 @@ async fn run<P: PlatformRef>(
                         });
                     }
                 }
-                ForegroundRequest::DiagnosticCe129Range { request, send_back } => {
+                ForegroundRequest::DiagnosticCe129Range {
+                    request,
+                    public,
+                    send_back,
+                } => {
                     if request.start > request.end {
                         let _ = send_back.send(Err(DiagnosticError::InvalidStateRange));
-                    } else {
+                    } else if !public {
                         state
                             .lock()
                             .await
                             .reads
-                            .start_diagnostic_range(request, send_back);
+                            .start_diagnostic_range(request, false, send_back);
+                    } else {
+                        let (tx, rx) = futures_channel::oneshot::channel();
+                        state
+                            .lock()
+                            .await
+                            .reads
+                            .start_diagnostic_range(request, true, tx);
+                        let timeout = platform.sleep(TIMEOUT);
+                        platform.spawn_task("jam-ce129-range-result".into(), async move {
+                            let result = future::or(
+                                async { rx.await.unwrap_or(Err(DiagnosticError::Unavailable)) },
+                                async {
+                                    timeout.await;
+                                    Err(DiagnosticError::StateTransport(net::RequestError::Timeout))
+                                },
+                            )
+                            .await;
+                            let _ = send_back.send(result);
+                        });
                     }
                 }
                 ForegroundRequest::ServicesCe129 { request, send_back } => {

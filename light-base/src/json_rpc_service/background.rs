@@ -1103,6 +1103,33 @@ pub(super) async fn run<TPlat: PlatformRef>(
                     | methods::MethodCall::jamHead_unstable_unpin { .. }
                     | methods::MethodCall::jamHead_unstable_unfollow { .. }
                     | methods::MethodCall::jam_unstable_capabilities { .. }
+                    | methods::MethodCall::jam_unstable_requestCe128 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe129 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe130 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe131 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe132 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe133 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe134 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe135 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe136 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe137 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe138 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe139 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe140 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe141 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe142 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe143 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe144 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe145 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe146 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe147 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe148 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe149 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe150 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe151 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe152 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe153 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe154 { .. }
                     | methods::MethodCall::jamState_unstable_snapshot { .. }
                     | methods::MethodCall::jamState_unstable_peerAttestedSnapshot { .. }
                     | methods::MethodCall::jamDiagnostics_unstable_ce128 { .. }
@@ -3272,6 +3299,33 @@ pub(super) async fn run<TPlat: PlatformRef>(
                     | methods::MethodCall::jamHead_unstable_unpin { .. }
                     | methods::MethodCall::jamHead_unstable_unfollow { .. }
                     | methods::MethodCall::jam_unstable_capabilities { .. }
+                    | methods::MethodCall::jam_unstable_requestCe128 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe129 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe130 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe131 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe132 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe133 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe134 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe135 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe136 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe137 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe138 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe139 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe140 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe141 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe142 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe143 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe144 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe145 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe146 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe147 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe148 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe149 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe150 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe151 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe152 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe153 { .. }
+                    | methods::MethodCall::jam_unstable_requestCe154 { .. }
                     | methods::MethodCall::jamState_unstable_snapshot { .. }
                     | methods::MethodCall::jamState_unstable_peerAttestedSnapshot { .. }
                     | methods::MethodCall::jamDiagnostics_unstable_ce128 { .. }

@@ -367,6 +367,222 @@ fn announcement_only_accepts_explicit_ce128_and_denies_legacy_lookup() {
 }
 
 #[test]
+fn offline_passive_chain_answers_finality_placeholders_without_dialing() {
+    smol::block_on(async {
+        let (platform, raw, hash, _) = fixture_setup();
+        let mut spec: Value = serde_json::from_str(&raw).unwrap();
+        spec["announcement_only"] = json!(true);
+        spec["bootnodes_p256"] = json!([]);
+        let mut client = RpcClient::new(&platform, &spec.to_string());
+        for (kind, args) in [(130, json!([prefixed(hash)])), (153, json!([0]))] {
+            let reply = client
+                .call(&alloc::format!("jam_unstable_requestCe{kind}"), args)
+                .await;
+            assert_eq!(
+                reply["result"],
+                json!({
+                    "origin":"placeholder", "requestedKind":kind, "wireKind":null, "payload":"0xDEADBEEF"
+                })
+            );
+        }
+        client.remove().await;
+        assert_eq!(platform.0.lock().unwrap().attempts, 0);
+    });
+}
+
+#[test]
+fn public_request_exchanges_preserve_messages_and_stream_outcomes() {
+    smol::block_on(async {
+        let (platform, raw, _, _) = fixture_setup();
+        let mut spec: Value = serde_json::from_str(&raw).unwrap();
+        spec["announcement_only"] = json!(true);
+        let preimage = vec![0xab, 0xcd];
+        let hash = blake2b_256(&preimage);
+        let announce = [&42u32.to_le_bytes()[..], &hash, &2u32.to_le_bytes()].concat();
+        platform.0.lock().unwrap().io.exchange_responses.extend([
+            Ok(Vec::new()),
+            Ok(framed(preimage.clone())),
+            Ok(vec![10, 0, 0, 0, 0xff]),
+            Err(Reset(Some(6), "unavailable")),
+        ]);
+        let mut client = RpcClient::new(&platform, &spec.to_string());
+        let invalid = client
+            .call("jam_unstable_requestCe143", json!([["0x12"]]))
+            .await;
+        assert_eq!(invalid["error"]["code"], -32602);
+        // Larger than the ordinary JAM RPC limit. The bounded bulk route
+        // must reach protocol validation without opening a stream.
+        let large_invalid_key = prefixed(vec![1; 40 * 1024]);
+        let invalid = client
+            .call("jam_unstable_requestCe143", json!([[large_invalid_key]]))
+            .await;
+        assert_eq!(invalid["error"]["code"], -32602);
+        assert!(platform.0.lock().unwrap().io.exchange_requests.is_empty());
+        let ack = client
+            .call(
+                "jam_unstable_requestCe142",
+                json!({"messages":[prefixed(&announce)]}),
+            )
+            .await;
+        assert_eq!(
+            ack["result"],
+            json!({
+                "origin":"peer","requestedKind":142,"wireKind":142,"messages":[]
+            }),
+            "{ack}"
+        );
+        let read = client
+            .call("jam_unstable_requestCe143", json!([[prefixed(hash)]]))
+            .await;
+        assert_eq!(
+            read["result"],
+            json!({
+                "origin":"peer","requestedKind":143,"wireKind":143,"messages":[prefixed(preimage)]
+            }),
+            "{read}"
+        );
+        for reason in ["InvalidResponse", "NoData"] {
+            let failure = client
+                .call("jam_unstable_requestCe143", json!([[prefixed(hash)]]))
+                .await;
+            assert_eq!(failure["error"]["code"], -33024, "{failure}");
+            assert!(
+                failure["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(reason),
+                "{failure}"
+            );
+        }
+        let send = [vec![142], framed(announce)].concat();
+        let read = [vec![143], framed(hash.to_vec())].concat();
+        assert_eq!(
+            platform.0.lock().unwrap().io.exchange_requests,
+            [send, read.clone(), read.clone(), read]
+        );
+    })
+}
+
+#[test]
+fn public_requests_project_exact_block_and_state_payloads_through_rpc() {
+    smol::block_on(async {
+        let (platform, raw, hash, header) = fixture_setup();
+        let block = [header.as_slice(), &[0; 7]].concat();
+        let key = [1; 31];
+        let entry = [&key[..], &[1, 0xab]].concat();
+        {
+            let mut peer = platform.0.lock().unwrap();
+            peer.responses.insert(hash, framed(block.clone()));
+            peer.io
+                .state_responses
+                .push_back(Ok([framed(vec![0xaa; 64]), framed(entry.clone())].concat()));
+        }
+        let mut spec: Value = serde_json::from_str(&raw).unwrap();
+        spec["announcement_only"] = json!(true);
+        let mut client = RpcClient::new(&platform, &spec.to_string());
+        for (kind, origin, item_key, expected) in [
+            (128, "peer", "blocks", &block),
+            (154, "derived-from-ce128", "headers", &header),
+        ] {
+            let reply = client
+                .call(
+                    &alloc::format!("jam_unstable_requestCe{kind}"),
+                    json!([prefixed(hash), 1, u32::MAX]),
+                )
+                .await;
+            let result = &reply["result"];
+            assert_eq!(result["origin"], origin, "{reply}");
+            assert_eq!(result["requestedKind"], kind);
+            assert_eq!(result["wireKind"], 128);
+            assert_eq!(result["payload"], prefixed(expected));
+            assert_eq!(result[item_key], json!([prefixed(expected)]));
+            assert_eq!(result["emptyReason"], Value::Null);
+        }
+        let reply = client
+            .call(
+                "jam_unstable_requestCe129",
+                json!([prefixed(hash), prefixed(key), prefixed([2; 31]), 0]),
+            )
+            .await;
+        assert_eq!(
+            reply["result"],
+            json!({
+                "origin":"peer", "requestedKind":129, "wireKind":129,
+                "payload":[prefixed([0xaa;64]), prefixed(entry)],
+                "nodes":[prefixed([0xaa;64])], "entries":[{"key":prefixed(key),"value":"0xab"}]
+            }),
+            "{reply}"
+        );
+        let peer = platform.0.lock().unwrap();
+        assert_eq!(peer.requests.len(), 2);
+        assert!(
+            peer.requests
+                .iter()
+                .all(|request| request.hash == hash && request.max_blocks == u32::MAX)
+        );
+        assert_eq!(peer.io.state_requests.len(), 1);
+        assert_eq!(
+            peer.io.state_requests[0],
+            smoldot::jam::trie::StateRequest {
+                block: hash,
+                start: key,
+                end: [2; 31],
+                max_size: 0,
+            }
+            .encode()
+        );
+    });
+}
+
+#[test]
+fn legacy_ce129_range_keeps_diagnostic_error_details_and_wire_bytes() {
+    smol::block_on(async {
+        let (platform, raw, hash, _) = fixture_setup();
+        let mut spec: Value = serde_json::from_str(&raw).unwrap();
+        spec["announcement_only"] = json!(true);
+        let mut client = RpcClient::new(&platform, &spec.to_string());
+        let key = [1; 31];
+        let entry = [&key[..], &[0]].concat();
+        let invalid = [
+            (
+                vec![],
+                [entry.as_slice(), entry.as_slice()].concat(),
+                "entries are not in strictly increasing key order",
+            ),
+            (
+                vec![],
+                [&[2; 31][..], &[0]].concat(),
+                "entry outside the inclusive requested range",
+            ),
+            (vec![0xaa; 128], vec![], "duplicate boundary node"),
+            (
+                vec![0xaa; 64],
+                vec![],
+                "encoded response exceeds requested maximum size",
+            ),
+        ];
+        for (nodes, entries, detail) in invalid {
+            let wire = [framed(nodes), framed(entries)].concat();
+            platform
+                .0
+                .lock()
+                .unwrap()
+                .io
+                .state_responses
+                .push_back(Ok(wire.clone()));
+            let reply = client
+                .call(
+                    "jamDiagnostics_unstable_ce129Range",
+                    json!([prefixed(hash), prefixed(key), prefixed(key), 0]),
+                )
+                .await;
+            assert_eq!(reply["result"]["decodeError"], detail, "{reply}");
+            assert_eq!(reply["result"]["wire"]["response"]["hex"], prefixed(wire));
+        }
+    });
+}
+
+#[test]
 fn announcement_only_serves_explicit_ce129_range_once_and_retains_malformed_evidence() {
     smol::block_on(async {
         let (platform, raw, block, _) = fixture_setup();
@@ -398,7 +614,7 @@ fn announcement_only_serves_explicit_ce129_range_once_and_retains_malformed_evid
             let reply = within(
                 10,
                 "explicit passive CE129",
-                service.diagnostic_ce129_range(request.clone()),
+                service.diagnostic_ce129_range(request.clone(), false),
             )
             .await
             .unwrap();
@@ -1285,21 +1501,40 @@ fn external_checkpoint_public_follow_header_and_older_peer_finality() {
                 assert_eq!(reply["result"], prefixed(header.encode(params)));
             }
             until(|| platform.0.lock().unwrap().io.pending_waits != 0).await;
-            {
+            let (attempts, connections, requests) = {
                 let c = platform.0.lock().unwrap();
-                assert_eq!(
-                    c.attempts, 1,
-                    "older peer finality must not disconnect a useful peer"
+                (c.attempts, c.io.live_connections, c.requests.clone())
+            };
+            assert_eq!(
+                attempts, 1,
+                "older peer finality must not disconnect a useful peer"
+            );
+            assert_eq!(connections, 1);
+
+            // The peer advertises genesis as finalized. Its one-block availability
+            // probe precedes the ascending walk from the locally trusted checkpoint.
+            let (probe, forward) = requests
+                .split_first()
+                .expect("expected the peer state probe");
+            assert_eq!(probe.hash, parsed.genesis_header().hash(params));
+            assert_eq!(probe.direction, Direction::DescendingInclusive);
+            assert_eq!(probe.max_blocks, 1);
+
+            let mut index = anchor_index;
+            for request in forward {
+                assert!(
+                    index < tip_index,
+                    "unexpected request after the advertised tip"
                 );
-                assert_eq!(c.io.live_connections, 1);
-                let mut index = anchor_index;
-                for request in &c.requests {
-                    assert_eq!(request.hash, headers[index].hash(params));
-                    assert!((1..=4).contains(&request.max_blocks));
-                    assert_eq!(request.direction, Direction::AscendingExclusive);
-                    index += usize::try_from(request.max_blocks).unwrap();
-                }
+                assert_eq!(request.hash, headers[index].hash(params));
+                assert_eq!(request.direction, Direction::AscendingExclusive);
+                assert!((1..=4).contains(&request.max_blocks));
+                // The last response can contain fewer blocks than requested.
+                index += usize::try_from(request.max_blocks)
+                    .unwrap()
+                    .min(tip_index - index);
             }
+            assert_eq!(index, tip_index);
             rpc.remove().await;
             until(|| torn_down(&platform)).await;
         });

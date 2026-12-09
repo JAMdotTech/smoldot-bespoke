@@ -182,6 +182,7 @@ fn state(config: Config) -> State {
         peer_attested_target: None,
         peer_availability_target: None,
         diagnostic_ce128: None,
+        exchange: None,
         manual_finality: None,
         params: config.params,
         subscribers: Vec::new(),
@@ -243,6 +244,8 @@ struct Control {
 
 #[derive(Default)]
 struct IoState {
+    exchange_requests: Vec<Vec<u8>>,
+    exchange_responses: VecDeque<Result<Vec<u8>, Reset>>,
     state_responses: VecDeque<Result<Vec<u8>, Reset>>,
     state_requests: Vec<Vec<u8>>,
     params: Option<Params>,
@@ -344,7 +347,6 @@ impl Control {
 
     /// The scripted CE 128 response to `request`.
     fn blocks(&mut self, request: BlockRequest) -> Result<Vec<u8>, Reset> {
-        assert!((1..=64).contains(&request.max_blocks));
         let reset = self.io.block_resets.front();
         if reset.is_some_and(|(direction, _)| *direction == request.direction) {
             let (_, reason) = self.io.block_resets.pop_front().unwrap();
@@ -353,6 +355,7 @@ impl Control {
         }
         let mut payload = Vec::new();
         let mut hash = request.hash;
+        // The script serves at most 64 blocks even if the caller sends u32::MAX.
         for _ in 0..request.max_blocks.min(64) {
             let response = match request.direction {
                 Direction::DescendingInclusive => self.responses.get_key_value(&hash),
@@ -393,8 +396,9 @@ impl Control {
             .io
             .reject_batch_above
             .is_some_and(|limit| request.max_blocks > limit);
+        let empty_request = request.max_blocks == 0;
         self.requests.push(request);
-        if payload.is_empty() {
+        if payload.is_empty() && !empty_request {
             self.io.no_blocks += 1;
             return Err(Reset(Some(6), "no block"));
         }
@@ -658,6 +662,12 @@ impl PlatformRef for FakePlatform {
                 128 => c.blocks(BlockRequest::decode(&stream.outgoing[5..]).unwrap())?,
                 129 => c.state(stream.outgoing[5..].to_vec())?,
                 130 => c.proof(stream.outgoing[5..37].try_into().unwrap())?,
+                131..=152 => {
+                    c.io.exchange_requests.push(stream.outgoing.clone());
+                    c.io.exchange_responses
+                        .pop_front()
+                        .expect("unscripted JAM exchange")?
+                }
                 153 => c.warp(u32::from_le_bytes(
                     stream.outgoing[5..9].try_into().unwrap(),
                 ))?,

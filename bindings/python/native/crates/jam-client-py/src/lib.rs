@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+use jam_ce128_core::requests::{self, PeerRequest, PeerResponse};
 use jam_ce128_core::{
     Ce128Error, ClientConfig, MAX_BLOCK_HEADERS_PER_REQUEST, MAX_RAW_BLOCKS_PER_SESSION,
     MAX_STATE_RANGES_PER_SESSION, MAX_STATE_RESPONSE_BYTES, Up0AndAscendingBlocksOutcome,
@@ -22,7 +23,7 @@ use pyo3::{
     create_exception,
     exceptions::{PyConnectionError, PyException, PyRuntimeError, PyTimeoutError, PyValueError},
     prelude::*,
-    types::PyBytes,
+    types::{PyBytes, PySequence},
 };
 use tokio::runtime::Runtime;
 use tokio_util::sync::CancellationToken;
@@ -264,13 +265,14 @@ fn py_error(error: Ce128Error) -> PyErr {
 /// certificate pin/local persistent identity. It never derives a P2P endpoint
 /// from an RPC URL, and `close()` cancels a bounded in-flight request before
 /// preventing future calls.
-#[pyclass]
+#[pyclass(subclass)]
 pub struct Ce128Client {
     config: ClientConfig,
     runtime: Runtime,
     cancellation: CancellationToken,
     closed: AtomicBool,
     request_lock: Mutex<()>,
+    request_timeout: Duration,
 }
 
 #[pymethods]
@@ -289,7 +291,9 @@ impl Ce128Client {
         local_certificate_der=None,
         local_private_key_der=None,
         max_response_bytes=1_048_576,
-        max_handshake_leaves=64
+        max_handshake_leaves=64,
+        protocol_version="0.8.0",
+        request_timeout_ms=10_000
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -305,7 +309,12 @@ impl Ce128Client {
         local_private_key_der: Option<&[u8]>,
         max_response_bytes: usize,
         max_handshake_leaves: usize,
+        protocol_version: &str,
+        request_timeout_ms: u64,
     ) -> PyResult<Self> {
+        if request_timeout_ms == 0 {
+            return Err(PyValueError::new_err("request_timeout_ms must be positive"));
+        }
         let config = ClientConfig::new(
             &endpoint,
             hash_from_slice(genesis_hash, "genesis_hash").map_err(py_error)?,
@@ -320,6 +329,7 @@ impl Ce128Client {
             max_response_bytes,
             max_handshake_leaves,
         )
+        .and_then(|cfg| cfg.with_protocol_version(protocol_version))
         .map_err(py_error)?;
         let runtime = Runtime::new().map_err(|error| {
             PyRuntimeError::new_err(format!("cannot create CE128 runtime: {error}"))
@@ -330,6 +340,7 @@ impl Ce128Client {
             cancellation: CancellationToken::new(),
             closed: AtomicBool::new(false),
             request_lock: Mutex::new(()),
+            request_timeout: Duration::from_millis(request_timeout_ms),
         })
     }
 
@@ -908,6 +919,112 @@ impl Ce128Client {
         }
     }
 
+    fn _request_range(
+        &self,
+        py: Python<'_>,
+        block_hash: &[u8],
+        direction: u8,
+        maximum: u32,
+        headers: bool,
+    ) -> PyResult<PyRange> {
+        let hash = hash_from_slice(block_hash, "block_hash").map_err(py_error)?;
+        let request = PeerRequest::range(hash, direction, maximum, headers).map_err(py_error)?;
+        let PeerResponse::Range {
+            payload,
+            items,
+            empty_reason,
+        } = self.exchange(py, request)?
+        else {
+            return Err(PyRuntimeError::new_err("expected a block range"));
+        };
+        Ok((
+            PyBytes::new(py, &payload).unbind(),
+            items
+                .iter()
+                .map(|item| PyBytes::new(py, item).unbind())
+                .collect(),
+            empty_reason,
+        ))
+    }
+
+    fn _request_exchange(
+        &self,
+        py: Python<'_>,
+        kind: u8,
+        messages: &Bound<'_, PySequence>,
+    ) -> PyResult<Vec<Py<PyBytes>>> {
+        let limits = self.config.exchange_limits();
+        let count = messages.len()?;
+        if count > limits.max_messages {
+            return Err(PyValueError::new_err("too many JAMNP messages"));
+        }
+        let mut remaining = limits.max_bytes;
+        let mut owned = Vec::with_capacity(count);
+        for i in 0..count {
+            let item = messages.get_item(i)?;
+            let bytes = item.downcast::<PyBytes>()?.as_bytes();
+            remaining = remaining
+                .checked_sub(bytes.len())
+                .ok_or_else(|| PyValueError::new_err("JAMNP request exceeds the byte limit"))?;
+            owned.push(bytes.to_vec());
+        }
+        let request = PeerRequest::outbound(&self.config, kind, owned).map_err(py_error)?;
+        let PeerResponse::Exchange(reply) = self.exchange(py, request)? else {
+            return Err(PyRuntimeError::new_err(
+                "expected a JAMNP exchange response",
+            ));
+        };
+        Ok(reply
+            .iter()
+            .map(|message| PyBytes::new(py, message).unbind())
+            .collect())
+    }
+
+    fn _request_state(
+        &self,
+        py: Python<'_>,
+        block_hash: &[u8],
+        start_key: &[u8],
+        end_key: &[u8],
+        max_size: u32,
+    ) -> PyResult<PyStateRange> {
+        let request = PeerRequest::state(
+            hash_from_slice(block_hash, "block_hash").map_err(py_error)?,
+            state_key_from_slice(start_key, "start_key").map_err(py_error)?,
+            state_key_from_slice(end_key, "end_key").map_err(py_error)?,
+            max_size,
+        )
+        .map_err(py_error)?;
+        let PeerResponse::State {
+            messages: (nodes_message, entries_message),
+            decoded,
+        } = self.exchange(py, request)?
+        else {
+            return Err(PyRuntimeError::new_err("expected a state range"));
+        };
+        Ok((
+            (
+                PyBytes::new(py, &nodes_message).unbind(),
+                PyBytes::new(py, &entries_message).unbind(),
+            ),
+            decoded
+                .nodes
+                .iter()
+                .map(|node| PyBytes::new(py, node).unbind())
+                .collect(),
+            decoded
+                .entries
+                .iter()
+                .map(|(key, value)| {
+                    (
+                        PyBytes::new(py, key).unbind(),
+                        PyBytes::new(py, value).unbind(),
+                    )
+                })
+                .collect(),
+        ))
+    }
+
     /// Cancels a current request and permanently closes this client instance.
     fn close(&self) {
         self.closed.store(true, Ordering::Release);
@@ -920,8 +1037,40 @@ impl Ce128Client {
     }
 }
 
+type PyRange = (Py<PyBytes>, Vec<Py<PyBytes>>, Option<&'static str>);
+type PyStateRange = (
+    (Py<PyBytes>, Py<PyBytes>),
+    Vec<Py<PyBytes>>,
+    Vec<(Py<PyBytes>, Py<PyBytes>)>,
+);
+
+impl Ce128Client {
+    fn exchange(&self, py: Python<'_>, request: PeerRequest) -> PyResult<PeerResponse> {
+        py.allow_threads(|| {
+            let _guard = self
+                .request_lock
+                .lock()
+                .map_err(|_| Ce128Error::Connection("request lock poisoned".into()))?;
+            if self.closed.load(Ordering::Acquire) {
+                return Err(Ce128Error::Closed);
+            }
+            self.runtime.block_on(requests::exchange(
+                &self.config,
+                request,
+                self.request_timeout,
+                self.cancellation.clone(),
+            ))
+        })
+        .map_err(py_error)
+    }
+}
+
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add(
+        "_PLACEHOLDER",
+        PyBytes::new(module.py(), &requests::PLACEHOLDER),
+    )?;
     module.add_class::<Ce128Client>()?;
     module.add_class::<PyUp0FinalityAnchorReceipt>()?;
     module.add_class::<PyCe129StateRequest>()?;

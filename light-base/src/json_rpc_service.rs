@@ -152,7 +152,7 @@ pub fn service<TPlat: PlatformRef>(config: Config<TPlat>) -> Frontend<TPlat> {
         responses_rx: Arc::new(async_lock::Mutex::new(Box::pin(responses_rx))),
         requests_tx,
         metrics: config.chain_metrics.clone(),
-        max_request_bytes: None,
+        jam_large_request: None,
     };
 
     let platform = config.platform.clone();
@@ -210,18 +210,19 @@ pub fn service_jam<TPlat: PlatformRef>(config: JamConfig<TPlat>) -> Frontend<TPl
             .min(32),
     );
     let (responses_tx, responses_rx) = async_channel::bounded(16);
+    let large_request = Arc::new(core::sync::atomic::AtomicBool::new(false));
     let frontend = Frontend {
         platform: config.platform.clone(),
         log_target: log_target.clone(),
         requests_tx,
         responses_rx: Arc::new(async_lock::Mutex::new(Box::pin(responses_rx))),
-        max_request_bytes: Some(64 * 1024),
+        jam_large_request: Some(large_request.clone()),
         // JAM serves no `sudo_unstable_metrics`; this counter is never read.
         metrics: Arc::new(crate::metrics::ChainMetrics::default()),
     };
     config.platform.clone().spawn_task(
         Cow::Owned(log_target),
-        background::run_jam(config, requests_rx, responses_tx),
+        background::run_jam(config, requests_rx, responses_tx, large_request),
     );
     frontend
 }
@@ -234,8 +235,8 @@ pub fn service_jam<TPlat: PlatformRef>(config: JamConfig<TPlat>) -> Frontend<TPl
 /// Destroying all the [`Frontend`]s automatically shuts down the associated service.
 #[derive(Clone)]
 pub struct Frontend<TPlat> {
-    /// Requests longer than this are refused with [`HandleRpcError::RequestTooLarge`].
-    max_request_bytes: Option<usize>,
+    /// JAM admits one explicit bulk exchange above the ordinary RPC limit at a time.
+    jam_large_request: Option<Arc<core::sync::atomic::AtomicBool>>,
     /// See [`Config::platform`].
     platform: TPlat,
 
@@ -253,6 +254,33 @@ pub struct Frontend<TPlat> {
     metrics: Arc<crate::metrics::ChainMetrics>,
 }
 
+const JAM_RPC_BYTES: usize = 64 * 1024;
+
+struct LargeExchangePermit(Arc<core::sync::atomic::AtomicBool>);
+
+impl Drop for LargeExchangePermit {
+    fn drop(&mut self) {
+        self.0.store(false, core::sync::atomic::Ordering::Release);
+    }
+}
+
+fn is_bulk_exchange_request(request: &str) -> bool {
+    if request.len() > 2 * smoldot::jam::exchange::MAX_EXCHANGE_BYTES + JAM_RPC_BYTES {
+        return false;
+    }
+    let Ok(rpc) = smoldot::json_rpc::parse::parse_request(request) else {
+        return false;
+    };
+    let Some(suffix) = rpc.method.strip_prefix("jam_unstable_requestCe") else {
+        return false;
+    };
+    suffix.len() == 3
+        && suffix
+            .parse::<u8>()
+            .is_ok_and(|kind| (131..=152).contains(&kind))
+        && rpc.id_json.is_some_and(|id| id.len() <= JAM_RPC_BYTES)
+}
+
 impl<TPlat: PlatformRef> Frontend<TPlat> {
     /// Queues the given JSON-RPC request to be processed in the background.
     ///
@@ -260,11 +288,17 @@ impl<TPlat: PlatformRef> Frontend<TPlat> {
     /// if the requests take a long time to process or if [`Frontend::next_json_rpc_response`]
     /// isn't called often enough.
     pub fn queue_rpc_request(&self, json_rpc_request: String) -> Result<(), HandleRpcError> {
-        if self
-            .max_request_bytes
-            .is_some_and(|max| json_rpc_request.len() > max)
-        {
-            return Err(HandleRpcError::RequestTooLarge { json_rpc_request });
+        let large = self
+            .jam_large_request
+            .as_ref()
+            .filter(|_| json_rpc_request.len() > JAM_RPC_BYTES);
+        if let Some(slot) = large {
+            if !is_bulk_exchange_request(&json_rpc_request) {
+                return Err(HandleRpcError::RequestTooLarge { json_rpc_request });
+            }
+            if slot.swap(true, core::sync::atomic::Ordering::AcqRel) {
+                return Err(HandleRpcError::TooManyPendingRequests { json_rpc_request });
+            }
         }
         let log_friendly_request =
             crate::util::truncated_str(json_rpc_request.chars().filter(|c| !c.is_control()), 250)
@@ -282,9 +316,14 @@ impl<TPlat: PlatformRef> Frontend<TPlat> {
                 );
                 Ok(())
             }
-            Err(err) => Err(HandleRpcError::TooManyPendingRequests {
-                json_rpc_request: err.into_inner(),
-            }),
+            Err(err) => {
+                if let Some(slot) = large {
+                    slot.store(false, core::sync::atomic::Ordering::Release);
+                }
+                Err(HandleRpcError::TooManyPendingRequests {
+                    json_rpc_request: err.into_inner(),
+                })
+            }
         }
     }
 

@@ -647,16 +647,6 @@ pub fn split_extrinsic<'a>(params: &Params, body: &'a [u8]) -> Result<[&'a [u8];
 
 fn extrinsic_group_ends(params: &Params, bytes: &[u8]) -> Result<[usize; 5], DecodeError> {
     let mut input = Decoder::new(bytes);
-    fn fixed(input: &mut Decoder<'_>, max: usize, width: usize) -> Result<(), DecodeError> {
-        let count = input.length(max)?;
-        input.take(count.checked_mul(width).ok_or(DecodeError::LengthLimit)?)?;
-        Ok(())
-    }
-    fn blob(input: &mut Decoder<'_>) -> Result<(), DecodeError> {
-        let len = input.length(input.bytes.len())?;
-        input.take(len)?;
-        Ok(())
-    }
     fn boolean(input: &mut Decoder<'_>) -> Result<(), DecodeError> {
         match input.byte()? {
             0 | 1 => Ok(()),
@@ -682,27 +672,7 @@ fn extrinsic_group_ends(params: &Params, bytes: &[u8]) -> Result<[usize; 5], Dec
     let preimages_end = bytes.len() - input.bytes.len();
     let guarantees = input.length(usize::from(params.core_count))?;
     for _ in 0..guarantees {
-        // Availability specification (including GP 0.8's erasure shards),
-        // followed by refinement context's five hashes and two fixed slots.
-        input.take(104 + 168)?;
-        fixed(&mut input, usize::from(params.max_dependencies), 32)?;
-        input.natural()?; // core index
-        input.take(32)?; // authorizer
-        input.natural()?; // authorization gas
-        blob(&mut input)?; // authorization output
-        fixed(&mut input, usize::from(params.max_dependencies), 64)?;
-        let results = input.length(usize::from(params.max_work_items))?;
-        for _ in 0..results {
-            input.take(4 + 32 + 32 + 8)?;
-            match input.byte()? {
-                0 => blob(&mut input)?,
-                1..=6 => {}
-                tag => return Err(DecodeError::InvalidDiscriminant(tag)),
-            }
-            for _ in 0..5 {
-                input.natural()?;
-            }
-        }
+        skip_work_report(params, &mut input)?;
         input.take(4)?; // guarantee slot
         fixed(&mut input, 3, 2 + 64)?; // three guarantors per core
     }
@@ -745,6 +715,46 @@ fn extrinsic_group_ends(params: &Params, bytes: &[u8]) -> Result<[usize; 5], Dec
     ])
 }
 
+pub(super) fn fixed(input: &mut Decoder<'_>, max: usize, width: usize) -> Result<(), DecodeError> {
+    let count = input.length(max)?;
+    input.take(count.checked_mul(width).ok_or(DecodeError::LengthLimit)?)?;
+    Ok(())
+}
+
+fn blob(input: &mut Decoder<'_>) -> Result<(), DecodeError> {
+    let len = input.length(input.bytes.len())?;
+    input.take(len)?;
+    Ok(())
+}
+
+/// Consumes one GP work-report, shared by block extrinsics and CE135/136.
+pub(super) fn skip_work_report(
+    params: &Params,
+    input: &mut Decoder<'_>,
+) -> Result<(), DecodeError> {
+    // Availability specification and refinement context's five hashes and two slots.
+    input.take(104 + 168)?;
+    fixed(input, usize::from(params.max_dependencies), 32)?;
+    input.natural()?; // core index
+    input.take(32)?; // authorizer
+    input.natural()?; // authorization gas
+    blob(input)?; // authorization output
+    fixed(input, usize::from(params.max_dependencies), 64)?;
+    let results = input.length(usize::from(params.max_work_items))?;
+    for _ in 0..results {
+        input.take(4 + 32 + 32 + 8)?;
+        match input.byte()? {
+            0 => blob(input)?,
+            1..=6 => {}
+            tag => return Err(DecodeError::InvalidDiscriminant(tag)),
+        }
+        for _ in 0..5 {
+            input.natural()?;
+        }
+    }
+    Ok(())
+}
+
 /// One structurally delimited CE128 block header retained exactly as it
 /// appeared on the wire.
 ///
@@ -756,6 +766,36 @@ pub struct RawBlockHeader {
     pub encoded: Vec<u8>,
     pub hash: Hash,
     pub parent: Hash,
+}
+
+/// Original wire slices of one complete CE128 block and its header prefix.
+#[derive(Debug, PartialEq, Eq)]
+pub struct BlockSpan<'a> {
+    pub block: &'a [u8],
+    pub header: &'a [u8],
+    pub hash: Hash,
+    pub parent: Hash,
+}
+
+pub(super) fn read_block_span<'a>(
+    params: &Params,
+    input: &mut Decoder<'a>,
+    body_budget: &mut usize,
+) -> Result<BlockSpan<'a>, DecodeError> {
+    let start = input.remaining();
+    let header = read_header(params, input)?;
+    let header_bytes = &start[..start.len() - input.remaining().len()];
+    let body_len = skip_extrinsic(params, input.remaining())?;
+    *body_budget = body_budget
+        .checked_sub(body_len)
+        .ok_or(DecodeError::LengthLimit)?;
+    input.take(body_len)?;
+    Ok(BlockSpan {
+        block: &start[..start.len() - input.remaining().len()],
+        header: header_bytes,
+        hash: header_hash(header_bytes),
+        parent: header.parent,
+    })
 }
 
 /// Structurally separates a CE128 block sequence while retaining only the
@@ -780,28 +820,18 @@ pub fn decode_block_header_sequence(
         if headers.len() >= max_blocks {
             return Err(DecodeError::LengthLimit);
         }
-        let header_start = bytes.len() - input.bytes.len();
-        let header = read_header(params, &mut input)?;
-        let header_end = bytes.len() - input.bytes.len();
-        let body_len = skip_extrinsic(params, input.bytes)?;
-        body_budget = body_budget
-            .checked_sub(body_len)
-            .ok_or(DecodeError::LengthLimit)?;
-        let encoded = bytes
-            .get(header_start..header_end)
-            .ok_or(DecodeError::UnexpectedEnd)?;
+        let span = read_block_span(params, &mut input, &mut body_budget)?;
         let mut original = Vec::new();
         original
-            .try_reserve_exact(encoded.len())
+            .try_reserve_exact(span.header.len())
             .map_err(|_| DecodeError::AllocationFailed)?;
-        original.extend_from_slice(encoded);
-        input.take(body_len)?;
+        original.extend_from_slice(span.header);
         headers
             .try_reserve(1)
             .map_err(|_| DecodeError::AllocationFailed)?;
         headers.push(RawBlockHeader {
-            hash: header_hash(&original),
-            parent: header.parent,
+            hash: span.hash,
+            parent: span.parent,
             encoded: original,
         });
     }

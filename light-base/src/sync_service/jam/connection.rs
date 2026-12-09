@@ -401,8 +401,11 @@ pub(super) struct Conn<'a, P: PlatformRef> {
     pub(super) requested: Option<InFlight<P::Instant, BlockRequest>>,
     pub(super) proof_requested: Option<InFlight<P::Instant, Hash>>,
     pub(super) state_requested: Option<InFlight<P::Instant, ()>>,
+    exchange: Option<InFlight<P::Instant, (u8, super::ExchangeReply)>>,
     pub(super) finality_diagnostic: Option<InFlight<P::Instant, net::FinalityRequest>>,
     pub(super) advertised: Option<Final>,
+    /// Hashes named by this connection's UP0 handshake or most recent announcement.
+    pub(super) advertised_leaves: Vec<Hash>,
     /// The advertised peer state hint already queried by CE 128 on this
     /// connection. A later advertised hash becomes eligible for one retry.
     pub(super) state_anchor_attempt: Option<Hash>,
@@ -488,8 +491,10 @@ pub(super) async fn drive_connection<P: PlatformRef>(
         requested: None,
         proof_requested: None,
         state_requested: None,
+        exchange: None,
         finality_diagnostic: None,
         advertised: None,
+        advertised_leaves: Vec::new(),
         state_anchor_attempt: None,
         advertisement_revision: 0,
         warped: false,
@@ -545,6 +550,9 @@ impl<P: PlatformRef> Conn<'_, P> {
         }
         // The explicit browser diagnostic takes priority over automatic state
         // availability work, but uses the same bounded CE128 request slot.
+        if self.handshaken && self.exchange.is_none() {
+            self.start_exchange().await;
+        }
         if self.handshaken && self.requested.is_none() && self.finality_diagnostic.is_none() {
             self.request_diagnostic_ce128().await?;
         }
@@ -645,8 +653,59 @@ impl<P: PlatformRef> Conn<'_, P> {
         self.wait(pause_imports).await
     }
 
+    async fn start_exchange(&mut self) {
+        let Some(pending) = self.state.lock().await.exchange.take() else {
+            return;
+        };
+        if pending.send_back.is_canceled() {
+            return;
+        }
+        match self.connection.request_exchange_with_byte_limit(
+            pending.kind,
+            pending.messages,
+            smoldot::jam::exchange::MAX_EXCHANGE_BYTES,
+        ) {
+            Ok(id) => {
+                self.exchange = Some(InFlight::new(
+                    id,
+                    (pending.kind, pending.send_back),
+                    self.platform.now(),
+                    Tag::new("public-exchange"),
+                ));
+                self.local_progress = true;
+            }
+            Err(error) => {
+                let error = if error == net::Error::Limit {
+                    super::ExchangeRpcError::Busy
+                } else {
+                    super::ExchangeRpcError::Unavailable
+                };
+                let _ = pending.send_back.send(Err(error));
+            }
+        }
+    }
+
     /// Ends the connection once one of its deadlines has passed.
     async fn check_deadlines(&mut self, now: &P::Instant) -> Result<(), End> {
+        if self
+            .exchange
+            .as_ref()
+            .is_some_and(|r| r.expected.1.is_canceled())
+            || InFlight::timed_out(&self.exchange, now).is_some()
+        {
+            let flight = self.exchange.take().unwrap();
+            let _ = self
+                .connection
+                .cancel_request(flight.id, net::RequestError::Timeout);
+            self.streams
+                .retain(|stream| stream.request != Some(flight.id));
+            let _ = flight
+                .expected
+                .1
+                .send(Err(super::ExchangeRpcError::Transport(
+                    net::RequestError::Timeout,
+                )));
+        }
         if let Some(id) = InFlight::timed_out(&self.finality_diagnostic, now) {
             let _ = self
                 .connection
@@ -766,7 +825,8 @@ impl<P: PlatformRef> Conn<'_, P> {
                 if reason == net::RequestError::ResetWithoutCode {
                     self.resets_without_code += 1;
                 }
-                if InFlight::holds(&self.state_requested, request)
+                if InFlight::holds(&self.exchange, request)
+                    || InFlight::holds(&self.state_requested, request)
                     || InFlight::holds(&self.finality_diagnostic, request)
                     || InFlight::holds(&self.requested, request)
                     || InFlight::holds(&self.warp_requested, request)
@@ -803,7 +863,11 @@ impl<P: PlatformRef> Conn<'_, P> {
                 None => return Err(End::Transport),
             };
             drop(access);
-            let incoming_limit = if InFlight::holds(&self.state_requested, request) {
+            let is_exchange = InFlight::holds(&self.exchange, request);
+            let incoming_limit = if is_exchange {
+                smoldot::jam::exchange::MAX_EXCHANGE_BYTES
+                    + 4 * smoldot::jam::exchange::MAX_EXCHANGE_MESSAGES
+            } else if InFlight::holds(&self.state_requested, request) {
                 FRAME_BYTES + 496 * 64 + 8
             } else if InFlight::holds(&self.warp_requested, request) {
                 WARP_BYTES + 4
@@ -811,7 +875,8 @@ impl<P: PlatformRef> Conn<'_, P> {
                 FRAME_BYTES + 4
             };
             if rw.incoming_buffer.len() > incoming_limit
-                && (InFlight::holds(&self.requested, request)
+                && (is_exchange
+                    || InFlight::holds(&self.requested, request)
                     || InFlight::holds(&self.finality_diagnostic, request)
                     || InFlight::holding(&self.state_requested, request)
                         .is_some_and(|flight| flight.tag.purpose == super::reads::RANGE_DIAGNOSTIC))
@@ -896,6 +961,7 @@ impl<P: PlatformRef> Conn<'_, P> {
                         | net::Event::DiagnosticBlockResponse { .. }
                         | net::Event::StateResponse { .. }
                         | net::Event::DiagnosticStateResponse { .. }
+                        | net::Event::ExchangeResponse { .. }
                         | net::Event::DiagnosticFinalityResponse { .. }
                         | net::Event::JustificationResponse { .. }
                         | net::Event::WarpResponse { .. }
@@ -926,6 +992,28 @@ impl<P: PlatformRef> Conn<'_, P> {
     /// Handles one event of the connection.
     async fn handle(&mut self, event: net::Event) -> Result<(), End> {
         match event {
+            net::Event::ExchangeResponse {
+                request_id,
+                kind,
+                messages,
+            } => {
+                let flight = self.exchange.take().ok_or(End::UnexpectedResponse)?;
+                if flight.id != request_id || flight.expected.0 != kind {
+                    return Err(End::UnexpectedResponse);
+                }
+                let _ = flight.expected.1.send(Ok(messages));
+                Ok(())
+            }
+            net::Event::RequestFailed { request_id, reason }
+                if InFlight::holds(&self.exchange, Some(request_id)) =>
+            {
+                let flight = self.exchange.take().unwrap();
+                let _ = flight
+                    .expected
+                    .1
+                    .send(Err(super::ExchangeRpcError::Transport(reason)));
+                Ok(())
+            }
             net::Event::DiagnosticFinalityResponse {
                 request_id,
                 payload,
@@ -1095,11 +1183,19 @@ impl<P: PlatformRef> Conn<'_, P> {
                 let Some((kind, _)) = self.opening.take() else {
                     return Err(End::ProtocolError);
                 };
+                // A timed-out or cancelled call may already have released a
+                // reservation while the platform was still opening its stream.
+                if let net::SubstreamKind::Exchange { request_id, .. } = kind
+                    && !InFlight::holds(&self.exchange, Some(request_id))
+                {
+                    return Ok(());
+                }
                 request = match kind {
                     net::SubstreamKind::Ce128 { request_id }
                     | net::SubstreamKind::Ce129 { request_id }
                     | net::SubstreamKind::Ce130 { request_id }
-                    | net::SubstreamKind::Ce153 { request_id } => Some(request_id),
+                    | net::SubstreamKind::Ce153 { request_id }
+                    | net::SubstreamKind::Exchange { request_id, .. } => Some(request_id),
                     _ => None,
                 };
                 if self.connection.substream_opened(id, kind).is_err() {
@@ -1112,6 +1208,7 @@ impl<P: PlatformRef> Conn<'_, P> {
                         | net::SubstreamKind::Ce129 { .. }
                         | net::SubstreamKind::Ce130 { .. }
                         | net::SubstreamKind::Ce153 { .. }
+                        | net::SubstreamKind::Exchange { .. }
                 )
             }
             SubstreamDirection::Inbound => {

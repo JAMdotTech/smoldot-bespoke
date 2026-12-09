@@ -11,6 +11,41 @@ Applications own finality policy and persistence. A collector must authenticate
 the original header byte span against a trusted hash with BLAKE2b-256 before
 storing it.
 
+## Outbound exchanges in v0.1.2
+
+Each method from `client.request_ce131(messages)` through
+`client.request_ce152(messages)` takes a list or tuple of encoded message
+bodies. Supply each body as `bytes`. The client frames them, sends them in one
+stream, and returns an `ExchangeResult` with a tuple of original peer messages.
+[Message layouts and Python examples](../../V0.1.2.md)
+
+## Exact requests introduced in v0.1.1
+
+Configure `Ce128Client` with the chain's `protocol_version="0.8.0"` or
+`"0.8.1"` and the connection deadline in `request_timeout_ms` (default
+10,000). Existing callers default to GP 0.8.0. ALPN identifies the transport.
+The configured Gray Paper profile determines how the client reads header bytes.
+
+| Method | Result |
+| --- | --- |
+| `client.request_ce128(block_hash, direction, max_blocks)` | One kind-128 exchange. `payload` contains the exact deframed sequence and `blocks` holds complete original block spans, including extrinsic bodies. |
+| `client.request_ce129(block_hash, start_key, end_key, max_size)` | One kind-129 exchange. `payload` contains the two deframed messages in order. `nodes` and `entries` contain the decoded peer-reported state data. The existing verified range method additionally checks a trusted posterior root. |
+| `client.request_ce154(block_hash, direction, max_headers)` | One kind-128 exchange. `headers` holds ordered original header spans and `payload` is their concatenation. |
+| `request_ce130(block_hash)` and `request_ce153(set_id)` | Local placeholders callable without a client. Both return the four bytes `DE AD BE EF`. |
+
+Use 32-byte hashes, 31-byte inclusive state keys, and unsigned 32-bit maxima
+and set IDs. Direction 0 walks from a child upwards in slot order. Direction
+1 starts at the anchor and walks towards its parents. Results carry
+`requested_kind`, `wire_kind` and `origin`. The latter is `peer`,
+`derived-from-ce128` or `placeholder`. Placeholders have `wire_kind=None`.
+`request_capabilities()` returns the origin for each method without a connection.
+
+An empty block/header result includes `empty_reason`. A zero maximum yields
+`zero-maximum`. A positive descending request can yield `unavailable`. For
+positive ascending requests, `known-tip` means the same peer advertised the
+anchor as a leaf, or as its finalized block with no leaves. An empty reply without that evidence is
+`indeterminate`. A stream reset raises an exception.
+
 ## Layout
 
 ```text
@@ -24,9 +59,8 @@ The native adapter compiles the fork's [Rust core](../../lib/) with the `std`
 feature. Its workspace and Cargo lockfile live under `native/`. Maturin packages
 the PyO3 module and the typed Python facade together. The Python distribution
 is `jam-explorer-jam-client` and the import is `jam_explorer_jam_client`.
-The native client uses the GP 0.8.0 header rules when it reads the supplied
-protocol parameter bytes. Its `alpn_version` argument selects the QUIC
-protocol name separately.
+`protocol_version` selects the header rules for the supplied protocol
+parameters. `alpn_version` separately selects the QUIC protocol name.
 
 ## Python API
 
@@ -246,7 +280,7 @@ The native tests use the fork's [CE128 vectors](../../contracts/jam-ce128/v1/)
 and [recorded CE129 exchange](../../lib/src/jam/trie/fixtures/polkajam-ce129.json).
 The authenticated peer fixture binds UDP on loopback. The release wheel is under
 `target/wheels/` at the fork root. For example, a Windows x64 build produces
-`jam_explorer_jam_client-0.1.0-cp312-abi3-win_amd64.whl`.
+`jam_explorer_jam_client-0.1.2-cp312-abi3-win_amd64.whl`.
 
 From `bindings/python`, run the fork's installed-wheel check with a supported
 interpreter. Replace `<wheel-name>` with the filename printed by Maturin.
