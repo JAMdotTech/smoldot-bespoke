@@ -1501,21 +1501,40 @@ fn external_checkpoint_public_follow_header_and_older_peer_finality() {
                 assert_eq!(reply["result"], prefixed(header.encode(params)));
             }
             until(|| platform.0.lock().unwrap().io.pending_waits != 0).await;
-            {
+            let (attempts, connections, requests) = {
                 let c = platform.0.lock().unwrap();
-                assert_eq!(
-                    c.attempts, 1,
-                    "older peer finality must not disconnect a useful peer"
+                (c.attempts, c.io.live_connections, c.requests.clone())
+            };
+            assert_eq!(
+                attempts, 1,
+                "older peer finality must not disconnect a useful peer"
+            );
+            assert_eq!(connections, 1);
+
+            // The peer advertises genesis as finalized. Its one-block availability
+            // probe precedes the ascending walk from the locally trusted checkpoint.
+            let (probe, forward) = requests
+                .split_first()
+                .expect("expected the peer state probe");
+            assert_eq!(probe.hash, parsed.genesis_header().hash(params));
+            assert_eq!(probe.direction, Direction::DescendingInclusive);
+            assert_eq!(probe.max_blocks, 1);
+
+            let mut index = anchor_index;
+            for request in forward {
+                assert!(
+                    index < tip_index,
+                    "unexpected request after the advertised tip"
                 );
-                assert_eq!(c.io.live_connections, 1);
-                let mut index = anchor_index;
-                for request in &c.requests {
-                    assert_eq!(request.hash, headers[index].hash(params));
-                    assert!((1..=4).contains(&request.max_blocks));
-                    assert_eq!(request.direction, Direction::AscendingExclusive);
-                    index += usize::try_from(request.max_blocks).unwrap();
-                }
+                assert_eq!(request.hash, headers[index].hash(params));
+                assert_eq!(request.direction, Direction::AscendingExclusive);
+                assert!((1..=4).contains(&request.max_blocks));
+                // The last response can contain fewer blocks than requested.
+                index += usize::try_from(request.max_blocks)
+                    .unwrap()
+                    .min(tip_index - index);
             }
+            assert_eq!(index, tip_index);
             rpc.remove().await;
             until(|| torn_down(&platform)).await;
         });
