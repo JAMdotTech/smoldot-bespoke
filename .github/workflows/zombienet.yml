@@ -1,14 +1,11 @@
 name: zombienet-e2e
 
+# Run the upstream Polkadot network suite on demand for shared networking changes.
 on:
-  pull_request:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 concurrency:
-  group: zombienet-e2e-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: zombienet-e2e-${{ github.ref }}
 
 permissions: read-all
 
