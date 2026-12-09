@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "jam-explorer-jam-client"
-version = "0.1.2"
+version = "0.1.3"
 description = "Native JAMNP-S client for UP0, blocks, state ranges and caller-initiated CE131–CE152 exchanges"
 readme = "README.md"
 license = "GPL-3.0-or-later WITH Classpath-exception-2.0"

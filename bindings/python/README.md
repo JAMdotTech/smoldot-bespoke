@@ -280,7 +280,7 @@ The native tests use the fork's [CE128 vectors](../../contracts/jam-ce128/v1/)
 and [recorded CE129 exchange](../../lib/src/jam/trie/fixtures/polkajam-ce129.json).
 The authenticated peer fixture binds UDP on loopback. The release wheel is under
 `target/wheels/` at the fork root. For example, a Windows x64 build produces
-`jam_explorer_jam_client-0.1.2-cp312-abi3-win_amd64.whl`.
+`jam_explorer_jam_client-0.1.3-cp312-abi3-win_amd64.whl`.
 
 From `bindings/python`, run the fork's installed-wheel check with a supported
 interpreter. Replace `<wheel-name>` with the filename printed by Maturin.
