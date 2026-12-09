@@ -413,7 +413,9 @@ fn public_request_exchanges_preserve_messages_and_stream_outcomes() {
         // Larger than the ordinary JAM RPC limit. The bounded bulk route
         // must reach protocol validation without opening a stream.
         let large_invalid_key = prefixed(vec![1; 40 * 1024]);
-        let invalid = client.call("jam_unstable_requestCe143", json!([[large_invalid_key]])).await;
+        let invalid = client
+            .call("jam_unstable_requestCe143", json!([[large_invalid_key]]))
+            .await;
         assert_eq!(invalid["error"]["code"], -32602);
         assert!(platform.0.lock().unwrap().io.exchange_requests.is_empty());
         let ack = client
